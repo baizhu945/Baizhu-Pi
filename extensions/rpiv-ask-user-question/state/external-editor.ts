@@ -9,7 +9,7 @@ export interface ExternalEditorTui {
 	requestRender(force?: boolean): void;
 }
 
-function runEditor(command: string, file: string): Promise<void> {
+function runEditor(command: string, file: string, signal?: AbortSignal): Promise<void> {
 	// Keep the command grammar identical to Pi's built-in external-editor flow. A
 	// separate shell or argv parser here would make Ctrl+G behave differently.
 	const [editor, ...args] = command.split(" ");
@@ -19,14 +19,28 @@ function runEditor(command: string, file: string): Promise<void> {
 		const child = spawn(editor, [...args, file], {
 			stdio: "inherit",
 			shell: process.platform === "win32",
+			signal,
 		});
-		child.once("error", reject);
-		child.once("close", (code, signal) => {
+		let forceKill: ReturnType<typeof setTimeout> | undefined;
+		child.once("error", error => {
+			// Wait for close on cancellation so the editor releases the terminal first.
+			if (error.name === "AbortError") {
+				forceKill = setTimeout(() => child.kill("SIGKILL"), 1000);
+			} else {
+				reject(error);
+			}
+		});
+		child.once("close", (code, exitSignal) => {
+			clearTimeout(forceKill);
+			if (signal?.aborted) {
+				reject(signal.reason);
+				return;
+			}
 			if (code === 0) {
 				resolve();
 				return;
 			}
-			const reason = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`;
+			const reason = exitSignal ? `signal ${exitSignal}` : `exit code ${code ?? "unknown"}`;
 			reject(new Error(`External editor exited with ${reason}`));
 		});
 	});
@@ -36,7 +50,8 @@ function runEditor(command: string, file: string): Promise<void> {
  * Edit a custom answer with Pi's configured external-editor command. The TUI lifecycle
  * and one-trailing-newline normalization intentionally match Pi's main editor flow.
  */
-export async function editWithExternalEditor(tui: ExternalEditorTui, command: string, value: string): Promise<string> {
+export async function editWithExternalEditor(tui: ExternalEditorTui, command: string, value: string, signal?: AbortSignal): Promise<string> {
+	signal?.throwIfAborted();
 	const tempDir = mkdtempSync(join(tmpdir(), "rpiv-ask-user-question-"));
 	const tempFile = join(tempDir, "answer.md");
 	let tuiStopped = false;
@@ -46,7 +61,7 @@ export async function editWithExternalEditor(tui: ExternalEditorTui, command: st
 		tui.stop();
 		tuiStopped = true;
 		process.stdout.write(`Launching external editor: ${command}\nPi will resume when the editor exits.\n`);
-		await runEditor(command, tempFile);
+		await runEditor(command, tempFile, signal);
 		return readFileSync(tempFile, "utf8").replace(/\r?\n$/, "");
 	} finally {
 		try {

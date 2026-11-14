@@ -56,7 +56,7 @@ export function addUsage(into: LifetimeUsage, delta: LifetimeUsage): void {
  * (`ToolResultEvent`, `ToolResultEventResult`, `AssistantMessage`, …), never a
  * flattened cost. Pi flattens only in computed read APIs it expects you to
  * render, like `SessionStats`. So both places we hand usage to someone else —
- * `AgentToolResult.usage` and the `subagents:completed` / `subagents:failed`
+ * native session usage and the `subagents:completed` / `subagents:failed`
  * events — carry this, and gain whatever pi adds to `Usage` for free.
  */
 export type ReportedUsage = {
@@ -89,43 +89,6 @@ export function toReportedUsage(u: LifetimeUsage): ReportedUsage | undefined {
     totalTokens: input + output + cacheRead + cacheWrite,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
   };
-}
-
-/**
- * Subagent spend that the parent session has not been told about yet.
- *
- * Subagents run in their own pi sessions, so none of what they spend appears in
- * the parent's `getSessionStats()`. Pi does aggregate `toolResult.usage` into
- * those stats, though — so the way back into the parent's footer and `/cost` is
- * to hang the spend on a tool result. Background and scheduled agents finish
- * between tool calls with nothing to hang it on, hence a pool: every assistant
- * message lands here as it happens, and the next tool result we return carries
- * whatever has accumulated.
- *
- * Drain empties it, so each message is reported exactly once no matter how many
- * results are returned or how many agents were running.
- */
-export class PendingUsagePool {
-  private pending: LifetimeUsage = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0, cost: 0 };
-  private dirty = false;
-
-  add(delta: LifetimeUsage): void {
-    addUsage(this.pending, delta);
-    this.dirty = true;
-  }
-
-  /**
-   * Take everything accumulated so far as a pi `Usage`, resetting the pool.
-   * Returns undefined when nothing is pending, so callers can leave the tool
-   * result untouched rather than attaching a zero.
-   */
-  drain(): ReportedUsage | undefined {
-    if (!this.dirty) return undefined;
-    const drained = toReportedUsage(this.pending);
-    this.pending = { input: 0, output: 0, cacheWrite: 0, cacheRead: 0, cost: 0 };
-    this.dirty = false;
-    return drained;
-  }
 }
 
 /** Minimal shape we read from upstream `getSessionStats()`. */

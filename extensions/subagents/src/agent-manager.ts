@@ -22,6 +22,7 @@ import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-wor
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { assignHandle, handleBase } from "./mention.js";
 import { describeModel } from "./model-resolver.js";
+import { observeSessionUsage } from "./session-usage.js";
 import { savedAgent, savedAgentSession } from "./saved-agent.js";
 import type { AgentConfig, AgentInvocation, AgentRecord, AgentTombstone, IsolationMode, MentionResolution, SubagentType, ThinkingLevel } from "./types.js";
 import { addUsage, type LifetimeUsage } from "./usage.js";
@@ -31,16 +32,8 @@ import { cleanupWorktree, createWorktree, isWorktreeIsolationEnabled, pruneWorkt
 export type OnAgentComplete = (record: AgentRecord) => void;
 export type OnAgentStart = (record: AgentRecord) => void;
 export type OnAgentCompact = (record: AgentRecord, info: CompactionInfo) => void;
-/**
- * Fired once per assistant `message_end`, for EVERY agent this manager owns —
- * top-level and nested alike, spawns and resumes. The one place where each
- * message is seen exactly once: `AgentRecord.lifetimeUsage` is deliberately
- * double-booked into ancestors (see `nested-tools.ts`) so a hidden child's spend
- * shows up on the record a human can see, which makes those records useless as
- * a basis for anything that must not count a message twice — parent-session
- * accounting above all.
- */
-export type OnAgentUsage = (record: AgentRecord, usage: LifetimeUsage) => void;
+/** Each billable event from a managed child session, including nested children. */
+export type OnAgentUsage = (record: AgentRecord, sessionId: string, usage: LifetimeUsage) => void;
 export type CompactionInfo = { reason: "manual" | "threshold" | "overflow"; tokensBefore: number };
 
 /**
@@ -826,7 +819,6 @@ export class AgentManager {
       },
       onAssistantUsage: (usage) => {
         addUsage(record.lifetimeUsage, usage);
-        try { this.onUsage?.(record, usage); } catch { /* usage observer */ }
         try { options.onAssistantUsage?.(usage); } catch { /* UI observer */ }
       },
       onCompaction: (info) => {
@@ -842,6 +834,10 @@ export class AgentManager {
       },
       onSessionCreated: (session) => {
         record.session = session;
+        if (this.onUsage) {
+          const sessionId = session.sessionManager.getSessionId();
+          observeSessionUsage(session, usage => this.onUsage?.(record, sessionId, usage));
+        }
         // Capture now, while the session object exists: after eviction this
         // path is the only thing that can reopen the conversation, and an
         // in-memory session reports undefined, which correctly means
@@ -1253,7 +1249,6 @@ export class AgentManager {
           },
           onAssistantUsage: (usage) => {
             addUsage(record.lifetimeUsage, usage);
-            try { this.onUsage?.(record, usage); } catch { /* usage observer */ }
             try { options?.onAssistantUsage?.(usage); } catch { /* UI observer */ }
           },
           onCompaction: (info) => {
@@ -1380,7 +1375,6 @@ export class AgentManager {
       },
       onAssistantUsage: (usage) => {
         addUsage(record.lifetimeUsage, usage);
-        try { this.onUsage?.(record, usage); } catch { /* usage observer */ }
         try { options.onAssistantUsage?.(usage); } catch { /* UI observer */ }
       },
       onCompaction: (info) => {

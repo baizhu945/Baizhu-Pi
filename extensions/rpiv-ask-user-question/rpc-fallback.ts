@@ -43,9 +43,11 @@ const MAX_PREVIEW_CHARS = 600;
  * and jiti transpiles without type-checking — `hasDialogUI` is the runtime
  * gate that makes the shape trustworthy.
  */
+type DialogOptions = { signal?: AbortSignal; timeout?: number };
+
 export type DialogUI = {
-	select: (title: string, options: string[], opts?: { signal?: AbortSignal }) => Promise<string | undefined>;
-	input: (title: string, placeholder?: string, opts?: { signal?: AbortSignal }) => Promise<string | undefined>;
+	select: (title: string, options: string[], opts?: DialogOptions) => Promise<string | undefined>;
+	input: (title: string, placeholder?: string, opts?: DialogOptions) => Promise<string | undefined>;
 };
 
 /** True when the host implements the select/input dialog primitives. */
@@ -87,13 +89,14 @@ function buildPreviewBlock(question: QuestionData): string {
  * `QuestionAnswer` is produced per question otherwise, so the envelope is
  * identical to the TUI path's.
  */
-export async function runRpcQuestionnaire(ui: DialogUI, params: QuestionParams, signal?: AbortSignal): Promise<QuestionnaireResult> {
+export async function runRpcQuestionnaire(ui: DialogUI, params: QuestionParams, signal?: AbortSignal, remainingTime?: () => number): Promise<QuestionnaireResult> {
 	const answers: QuestionAnswer[] = [];
+	const options = () => ({ signal, timeout: remainingTime?.() });
 	for (let qi = 0; qi < params.questions.length; qi++) {
 		signal?.throwIfAborted();
 		const q = params.questions[qi];
 		const header = q.header ? `[${q.header}] ` : "";
-		const answer = q.multiSelect ? await askMultiSelect(ui, q, qi, header, signal) : await askSingleSelect(ui, q, qi, header, signal);
+		const answer = q.multiSelect ? await askMultiSelect(ui, q, qi, header, options) : await askSingleSelect(ui, q, qi, header, options);
 		signal?.throwIfAborted();
 		if (answer === undefined) return { answers, cancelled: true };
 		answers.push(answer);
@@ -107,12 +110,13 @@ async function askSingleSelect(
 	q: QuestionData,
 	questionIndex: number,
 	header: string,
-	signal?: AbortSignal,
+	dialogOptions: () => DialogOptions,
 ): Promise<QuestionAnswer | undefined> {
 	const options = q.options.map(formatOptionLine);
 	options.push(`${q.options.length + 1}. ${displayLabel("other")}`);
-	const chosen = await ui.select(`${header}${q.question}${buildPreviewBlock(q)}`, options, { signal });
-	signal?.throwIfAborted();
+	const firstDialog = dialogOptions();
+	const chosen = await ui.select(`${header}${q.question}${buildPreviewBlock(q)}`, options, firstDialog);
+	firstDialog.signal?.throwIfAborted();
 	if (chosen == null) return undefined;
 	const idx = options.indexOf(chosen);
 	// A host returning something outside the offered list is indistinguishable
@@ -129,8 +133,8 @@ async function askSingleSelect(
 		};
 	}
 	// "Type something." sentinel → free-text follow-up.
-	const typed = await ui.input(`${header}${q.question}\n\n${t("rpc.custom_answer_title", CUSTOM_ANSWER_TITLE)}`, "", { signal });
-	signal?.throwIfAborted();
+	const typed = await ui.input(`${header}${q.question}\n\n${t("rpc.custom_answer_title", CUSTOM_ANSWER_TITLE)}`, "", dialogOptions());
+	firstDialog.signal?.throwIfAborted();
 	if (typed == null) return undefined;
 	return { questionIndex, question: q.question, kind: "custom", answer: typed };
 }
@@ -141,15 +145,16 @@ async function askMultiSelect(
 	q: QuestionData,
 	questionIndex: number,
 	header: string,
-	signal?: AbortSignal,
+	dialogOptions: () => DialogOptions,
 ): Promise<QuestionAnswer | undefined> {
 	const list = q.options.map(formatOptionLine).join("\n");
+	const options = dialogOptions();
 	const value = await ui.input(
 		`${header}${q.question}\n\n${list}\n\n${t("rpc.multi_instructions", MULTI_SELECT_INSTRUCTIONS)}`,
 		MULTI_SELECT_PLACEHOLDER,
-		{ signal },
+		options,
 	);
-	signal?.throwIfAborted();
+	options.signal?.throwIfAborted();
 	if (value == null) return undefined;
 	const trimmed = value.trim();
 	if (trimmed.length === 0) {

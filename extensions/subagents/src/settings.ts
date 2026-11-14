@@ -224,29 +224,7 @@ export interface SubagentsSettings {
    * meaning one thing here and another in the resolver.
    */
   fallbackSubagent?: string;
-  /**
-   * Whether this extension's tool results carry a `usage` field, so subagent
-   * spend reaches the parent session's own accounting. Defaults to `false`.
-   *
-   * Subagents run in their own pi sessions, so by default the parent's footer,
-   * statusline and `/cost` show only what the main model spent — a session that
-   * delegated most of its work reads as nearly free. Pi folds
-   * `toolResult.usage` into `getSessionStats()`, so attaching it makes those
-   * surfaces count subagents too, under `/cost`'s "Tools/summaries" bucket.
-   *
-   * Off by default because it changes numbers the user may already be tracking
-   * (a statusline reading session cost will step up), not because the numbers
-   * are wrong.
-   *
-   * Three properties of what gets reported:
-   *   - Tokens exclude `cacheRead`, for the reason in `usage.ts` — the parent's
-   *     token total therefore rises by billed tokens only.
-   *   - Cost is pi's own per-message `usage.cost.total`; we price nothing, and
-   *     a model pi has no rates for contributes 0.
-   *   - The context-window percentage is untouched. Pi derives it from assistant
-   *     messages alone (`getContextUsage`), so a delegating session's context
-   *     does not appear to fill up faster.
-   */
+  /** Include subagent tokens in the parent totals. Costs are always included. */
   reportUsage?: boolean;
   /**
    * Whether the subagent surfaces show an estimated dollar cost next to their
@@ -257,8 +235,7 @@ export interface SubagentsSettings {
    * rather than a billed figure, and it is omitted entirely when the model has
    * no pricing data, so a local model shows tokens and no dollars.
    *
-   * Independent of `reportUsage`: this one is what a human reads, that one is
-   * what the parent session counts.
+   * Independent of the total cost in the parent session footer.
    */
   showCost?: boolean;
 

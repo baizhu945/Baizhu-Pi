@@ -39,25 +39,36 @@ async function until(predicate) {
   const deadline = Date.now() + 6000;
   while (!predicate()) { assert(Date.now() < deadline, 'Timed out waiting for fixture'); await wait(10); }
 }
-function respond(stream, model, content, error) {
+function fixtureUsage(cost) {
+  return { input: cost ? 12 : 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: cost ? 12 : 0,
+    cost: { input: cost, output: 0, cacheRead: 0, cacheWrite: 0, total: cost } };
+}
+
+function respond(stream, model, content, error, cost = 0) {
   const message = { role: 'assistant', content, api: model.api, provider: model.provider, model: model.id,
     stopReason: error ? 'error' : content.some(p => p.type === 'toolCall') ? 'toolUse' : 'stop',
     ...(error ? { errorMessage: error } : {}), timestamp: Date.now(),
-    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } } };
+    usage: fixtureUsage(cost) };
   stream.push(error ? { type: 'error', reason: 'error', error: message } : { type: 'done', reason: message.stopReason, message });
   stream.end();
 }
 
 let sequence = 0;
-async function setup(t, produce, retry = { enabled: true, maxRetries: 2, baseDelayMs: 1 }, { persist = false } = {}) {
+async function setup(t, produce, retry = { enabled: true, maxRetries: 2, baseDelayMs: 1 }, {
+  persist = false, parentCost = 0, nested = false, reportUsage = false,
+} = {}) {
   const scratch = fs.mkdtempSync(path.join(tmpdir(), 'pi-subagent-recovery-'));
   const agentDir = path.join(scratch, 'agent');
   fs.mkdirSync(path.join(agentDir, 'agents'), { recursive: true });
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR, previousOffline = process.env.PI_OFFLINE, previousCwd = process.cwd();
   process.env.PI_CODING_AGENT_DIR = agentDir; process.env.PI_OFFLINE = '1'; process.chdir(scratch);
   fs.writeFileSync(path.join(agentDir, 'settings.json'), JSON.stringify({ compaction: { enabled: false }, retry }));
-  fs.writeFileSync(path.join(agentDir, 'subagents.json'), JSON.stringify({ schedulingEnabled: false, rememberAgents: false, outputTranscript: false }));
+  fs.writeFileSync(path.join(agentDir, 'subagents.json'), JSON.stringify({
+    schedulingEnabled: false, rememberAgents: false, outputTranscript: false, reportUsage,
+  }));
   fs.writeFileSync(path.join(agentDir, 'agents/recovery-fixture.md'), `---\nname: recovery-fixture\ndescription: Recovery fixture\ntools: read, write, edit\nextensions: false\nskills: false\ninherit_context: false\npersist_session: ${persist}\noutput_transcript: false\n---\nComplete the requested fixture.\n`);
+  if (nested) fs.writeFileSync(path.join(agentDir, 'agents/nesting-fixture.md'),
+    '---\nname: nesting-fixture\ndescription: Nesting fixture\nextensions: false\nskills: false\nallowed_subagents: all\noutput_transcript: false\n---\nDelegate the fixture.\n');
   const settingsManager = sdk.SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   const calls = [], models = [], events = [], failures = [];
   let api, ctx;
@@ -73,7 +84,7 @@ async function setup(t, produce, retry = { enabled: true, maxRetries: 2, baseDel
           calls.push(context);
           models.push(model.id);
           queueMicrotask(async () => {
-            try { const result = await produce(calls.length, context, scratch); respond(stream, model, result.content ?? [], result.error); }
+            try { const result = await produce(calls.length, context, scratch); respond(stream, model, result.content ?? [], result.error, result.cost); }
             catch (error) { respond(stream, model, [], String(error)); }
           });
           return stream;
@@ -88,7 +99,7 @@ async function setup(t, produce, retry = { enabled: true, maxRetries: 2, baseDel
   const { session } = await sdk.createAgentSession({ cwd: scratch, agentDir, settingsManager, resourceLoader: loader, sessionManager });
   await session.bindExtensions({ mode: 'sdk', onError: error => failures.push(error) });
   await session.setModel(session._modelRuntime.getModel(providerName, 'fixture'));
-  session.agent.streamFunction = model => { const stream = new AssistantMessageEventStream(); queueMicrotask(() => respond(stream, model, [{ type: 'text', text: 'parent acknowledged' }])); return stream; };
+  session.agent.streamFunction = model => { const stream = new AssistantMessageEventStream(); queueMicrotask(() => respond(stream, model, [{ type: 'text', text: 'parent acknowledged' }], undefined, parentCost)); return stream; };
   const execute = (name, params, toolCallId = 'fixture') => loader.getExtensions().extensions.flatMap(e => [...e.tools.values()]).find(t => t.definition.name === name).definition.execute(toolCallId, params, undefined, undefined, ctx);
   const notifications = (parent = session) => parent.messages.filter(m => m.role === 'custom' && m.customType === 'subagent-notification');
   const manager = () => globalThis[Symbol.for('pi-subagents:manager')];
@@ -344,6 +355,82 @@ test('Agent.resume continues the same saved child after the cleanup timer evicts
     assert.equal(h.notifications().at(-1).details.id, id);
     assert(h.calls[n - 1].messages.some(m => text(m.content) === `RESULT_${n - 1}`));
   }
+});
+
+test('parent cost includes background and nested requests while the child is still running', { timeout: 15000 }, async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  const h = await setup(t, async (n, context) => {
+    if (n === 1) return { cost: 0.125, content: [{ type: 'toolCall', id: 'delegate-cost', name: 'Agent',
+      arguments: { subagent_type: 'recovery-fixture', description: 'Nested cost fixture', prompt: 'Run the nested fixture.' } }] };
+    if (context.messages.some(m => m.role === 'user' && text(m.content) === 'Run the nested fixture.')) {
+      await gate;
+      return { cost: 0.25, content: [{ type: 'text', text: 'NESTED_COST_RESULT' }] };
+    }
+    return { cost: 0.5, content: [{ type: 'text', text: 'COST_RESULT' }] };
+  }, undefined, { nested: true, parentCost: 1 });
+  await h.session.prompt('Start the parent session.');
+  const contextBefore = h.session.getContextUsage();
+  const id = await h.spawn({ subagent_type: 'nesting-fixture' });
+  await until(() => h.calls.length === 3);
+  assert(h.session.getSessionStats().cost >= 1.125);
+  assert(!h.session.sessionManager.getEntries().some(e => e.type === 'usage' && e.usage.cost.total === 0.25));
+  assert.equal(h.session.getContextUsage().contextWindow, contextBefore.contextWindow);
+  release();
+  await h.settled(id);
+  await until(() => h.session.sessionManager.getEntries().some(e => e.type === 'usage' && e.usage.cost.total === 0.25));
+  const entries = h.session.sessionManager.getEntries().filter(e => e.type === 'usage' && e.kind === 'subagent');
+  assert.equal(entries[0].usage.cost.total, 0.125);
+  assert(entries.every(e => e.usage.input === 0));
+  assert.equal(new Set(entries.map(e => e.note)).size, 2);
+  const ownMessages = h.session.sessionManager.getEntries()
+    .filter(e => e.type === 'message' && e.message.role === 'assistant').map(e => e.message);
+  assert.equal(h.session.getSessionStats().tokens.input, ownMessages.reduce((sum, m) => sum + m.usage.input, 0));
+  assert.equal(h.session.getSessionStats().cost, ownMessages.reduce((sum, m) => sum + m.usage.cost.total, 0)
+    + entries.reduce((sum, e) => sum + e.usage.cost.total, 0));
+});
+
+test('saved child cost survives eviction, resume and reopening without counting it twice', { timeout: 15000 }, async t => {
+  const h = await withCleanupTimer(t, () => setup(t, n => ({
+    cost: n === 1 ? 0.125 : 0.25, content: [{ type: 'text', text: `SAVED_COST_${n}` }],
+  }), undefined, { persist: true, reportUsage: true }));
+  const id = await h.spawn();
+  await h.settled(id);
+  assert.equal(h.session.getSessionStats().cost, 0.125);
+  h.evict(id);
+  const file = h.session.sessionManager.getSessionFile();
+  const parent = await h.reopenParent(file);
+  assert.equal(parent.getSessionStats().cost, 0.125);
+  await h.execute('Agent', { resume: id, subagent_type: 'recovery-fixture', description: 'Resume cost fixture', prompt: 'Continue.' });
+  await until(() => h.notifications(parent).some(m => text(m.content).includes('SAVED_COST_2')));
+  assert.equal(parent.getSessionStats().cost, 0.375);
+  const restarted = await h.reopenParent(file);
+  assert.equal(restarted.getSessionStats().cost, 0.375);
+  assert.equal(restarted.getSessionStats().tokens.input, 24);
+});
+
+test('opening an old session restores child cost and credits amounts already carried by tool results', { timeout: 15000 }, async t => {
+  const h = await setup(t, () => ({ cost: 0.5, content: [{ type: 'text', text: 'HISTORICAL_COST' }] }),
+    undefined, { persist: true, parentCost: 1 });
+  await h.session.prompt('Start the parent session.');
+  await h.settled(await h.spawn());
+  const manager = h.session.sessionManager;
+  manager.appendMessage({ role: 'toolResult', toolName: 'Agent', toolCallId: 'legacy-cost', isError: false,
+    content: [{ type: 'text', text: 'Old tool result' }], timestamp: Date.now(), usage: fixtureUsage(0.125) });
+  const file = manager.getSessionFile();
+  const previous = sdk.parseSessionEntries(fs.readFileSync(file, 'utf8'));
+  const recorded = previous.find(e => e.type === 'usage' && e.kind === 'subagent');
+  fs.writeFileSync(file, previous.filter(e => e !== recorded).map(entry => JSON.stringify(
+    entry.parentId === recorded.id ? { ...entry, parentId: recorded.parentId } : entry,
+  )).join('\n') + '\n');
+  const first = await h.reopenParent(file);
+  const recovered = first.sessionManager.getEntries().filter(e => e.type === 'usage' && e.kind === 'subagent');
+  assert.deepEqual(recovered.map(e => e.usage.cost.total), [0.375]);
+  const total = first.getSessionStats().cost;
+  const second = await h.reopenParent(file);
+  assert.equal(second.getSessionStats().cost, total);
+  assert.equal(second.sessionManager.getEntries().filter(e => e.type === 'usage' && e.kind === 'subagent').length, 1);
 });
 
 test('a saved worktree child resumes from its previous branch in a new checkout', { timeout: 15000 }, async t => {

@@ -31,6 +31,7 @@ import { checkModelScope, isScopeModelsEnabled, setScopeModelsEnabled } from "./
 import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
 import { findSavedAgent, resolveConfiguredSessionDir, savedAgent, savedAgentSession } from "./saved-agent.js";
+import { backfillSubagentCost, recordSubagentUsage } from "./session-usage.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import { applyAndEmitLoaded, loadSettings, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
@@ -59,7 +60,7 @@ import { selectItem } from "./ui/select-item.js";
 import { wireWidgetCollapse } from "./ui/widget-collapse.js";
 import { renderWorkflowCard, renderWorkflowEntryCard } from "./ui/workflow-card.js";
 import { openWorkflowFromFleet, showWorkflowsMenu, type WorkflowMenuDeps } from "./ui/workflow-menu.js";
-import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent, type LifetimeUsage, PendingUsagePool, toReportedUsage } from "./usage.js";
+import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent, type LifetimeUsage, toReportedUsage } from "./usage.js";
 import { decideWorkflowCollision, FOREIGN_WORKFLOW_TOOL_NAMES } from "./workflow/collisions.js";
 import { WORKFLOW_ENTRY_TYPE, type WorkflowEntryData, workflowEntryData } from "./workflow/entry.js";
 import { createWorkflowHost } from "./workflow/host.js";
@@ -397,6 +398,7 @@ export default function (pi: ExtensionAPI) {
   const reloadCustomAgents = (strict = false, cwd = currentCtx?.cwd ?? process.cwd()) => {
     const userAgents = loadCustomAgents(cwd, strict);
     registerAgents(userAgents);
+    return userAgents;
   };
 
   // Initial load — the only strict one. A bad edit mid-session must not kill the
@@ -406,17 +408,10 @@ export default function (pi: ExtensionAPI) {
   // ---- Agent activity tracking + widget ----
   const agentActivity = new Map<string, AgentActivity>();
 
-  // ---- Usage reporting (both off by default; see SubagentsSettings) ----
-  /** Attach subagent spend to tool results, so the parent session counts it. */
+  // Costs always count in the parent. This setting also includes child tokens.
   let reportUsage = false;
   function isReportUsageEnabled(): boolean { return reportUsage; }
-  function setReportUsage(b: boolean): void {
-    reportUsage = b;
-    // Whatever accumulated while it was on is stale the moment it goes off:
-    // draining it later would bill the parent for a window the user opted out
-    // of, in one lump, on some unrelated later tool call.
-    if (!b) pendingUsage.drain();
-  }
+  function setReportUsage(b: boolean): void { reportUsage = b; }
   /** Show `~$X` next to token counts in the subagent surfaces. */
   let showCost = false;
   function isShowCostEnabled(): boolean { return showCost; }
@@ -443,7 +438,6 @@ export default function (pi: ExtensionAPI) {
     setViewerMarkdown(mode);
     persistSettings(ctx, `Viewer markdown set to ${mode}`);
   }
-  const pendingUsage = new PendingUsagePool();
 
   // ---- Cancellable completion notifications ----
   // Pi drains steering one message at a time. Keep results in this queue during
@@ -670,13 +664,11 @@ export default function (pi: ExtensionAPI) {
       tokensBefore: info.tokensBefore,
       compactionCount: record.compactionCount,
     });
-  }, (record, usage) => {
-    if (manager.getRecord(record.id) !== record) return;
-    // Every assistant message from every agent — nested included, exactly once.
-    // Parked here until a tool result can carry it back to the parent session;
-    // see `PendingUsagePool`. Skipped entirely when the feature is off, so no
-    // pool grows in a session that will never drain it.
-    if (reportUsage) pendingUsage.add(usage);
+  }, (record, sessionId, usage) => {
+    const ctx = currentCtx;
+    if (ctx && manager.getRecord(record.id) === record) {
+      recordSubagentUsage(ctx, sessionId, usage, reportUsage);
+    }
   });
 
   // Expose manager via Symbol.for() global registry for cross-package access.
@@ -839,7 +831,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (event, ctx) => {
     if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") resetSessionWork();
     currentCtx = ctx;
-    reloadCustomAgents(false, ctx.cwd);
+    const customAgents = reloadCustomAgents(false, ctx.cwd);
     completionsShuttingDown = false;
     parentAgentRunning = false;
     if (ctx.hasUI) {
@@ -847,6 +839,10 @@ export default function (pi: ExtensionAPI) {
       fleet.setUICtx(ctx.ui as any);
     }
     manager.clearCompleted(true);
+    await backfillSubagentCost(ctx, () => currentCtx === ctx, customAgents).catch(err => {
+      console.warn("[pi-subagents] Could not recover saved session costs:", err);
+    });
+    if (currentCtx !== ctx) return;
     // Guard mirrors the `!scheduler.isActive()` pattern below: session_start
     // fires once per activation, but a double-bind must not leak listeners.
     if (!rpcHandle) {
@@ -1048,7 +1044,7 @@ export default function (pi: ExtensionAPI) {
       // Not awaited: the clone runs a full model turn, and prompt() is blocked
       // until this hook returns. The user gets their prompt back immediately
       // and the agent appears in the widget when it starts.
-      void runMentionClone({ ctx, type, message: mention.message, agentTool: registeredAgentTool })
+      void runMentionClone({ ctx, type, message: mention.message, agentTool })
         .then(async (result) => {
           if (result.spawned) return;
           // A clone that could not run must not swallow the mention: start the
@@ -2138,39 +2134,7 @@ Calls start with fresh context unless inherit_context is true. resume continues 
 
     },
   });
-  /**
-   * Wrap a tool so its results carry back whatever subagent spend the parent
-   * session has not been told about yet (see `PendingUsagePool`).
-   *
-   * Pi copies `AgentToolResult.usage` onto the persisted tool-result message and
-   * folds it into `getSessionStats()`, which is what the footer, the statusline
-   * and `/cost` read — so this is the whole of "report usage to the parent".
-   *
-   * Nothing is attached to a call with no tool-call id. That is the `@handle`
-   * mention path (`mention-clone.ts`), which invokes this tool from a fork of the
-   * conversation that is discarded moments later: the result never becomes a
-   * message in the real session, so usage hung on it would be spend the user paid
-   * for and nobody counted. Skipping leaves it pending for the next real result.
-   */
-  function withUsageReporting<T extends { execute: (...args: any[]) => any }>(tool: T): T {
-    return {
-      ...tool,
-      execute: async (toolCallId: string | undefined, ...rest: any[]) => {
-        const result = await tool.execute(toolCallId, ...rest);
-        if (!reportUsage || !toolCallId) return result;
-        const usage = pendingUsage.drain();
-        return usage ? { ...result, usage } : result;
-      },
-    };
-  }
-  function registerToolReportingUsage(tool: any): void {
-    pi.registerTool(withUsageReporting(tool));
-  }
-
-  // The mention path is handed THIS object, not the bare `agentTool` — see the
-  // mention-clone header on why the clone must call the registered tool.
-  const registeredAgentTool = withUsageReporting(agentTool);
-  pi.registerTool(registeredAgentTool);
+  pi.registerTool(agentTool);
 
   // ---- Workflow tool ----
 
@@ -2195,7 +2159,6 @@ Calls start with fresh context unless inherit_context is true. resume continues 
     batchFinalizeTimer = undefined;
     currentBatchAgents = [];
     groupJoin.dispose();
-    pendingUsage.drain();
     agentActivity.clear();
     widget.resetSession();
     fleet.resetSession();
@@ -2626,7 +2589,7 @@ Calls start with fresh context unless inherit_context is true. resume continues 
 
   // ---- steer_subagent tool ----
 
-  registerToolReportingUsage(defineTool({
+  pi.registerTool(defineTool({
     name: SUBAGENT_TOOL_NAMES.STEER,
     label: "Steer Agent",
     description:
@@ -3386,9 +3349,9 @@ Write the file using the write tool. Only write the file, nothing else.`;
         },
         {
           id: "reportUsage",
-          label: "Report usage to session",
+          label: "Include subagent tokens",
           description:
-            "Add subagent tokens and cost to this session's own totals, so pi's footer and /cost stop reading a delegating session as nearly free. Reported on the next tool result (agents that finish in the background are counted on the one after). Context-window % is unaffected.",
+            "Include future subagent token usage in this session’s totals. The session cost always includes subagent spending.",
           currentValue: isReportUsageEnabled() ? "on" : "off",
           values: ["on", "off"],
         },
@@ -3543,8 +3506,8 @@ Write the file using the write tool. Only write the file, nothing else.`;
         notifyApplied(
           ctx,
           enabled
-            ? "Subagent usage now counted in this session's totals"
-            : "Subagent usage no longer counted in this session's totals",
+            ? "Future subagent tokens will count in this session's totals"
+            : "Future subagent tokens will be excluded from this session's totals",
         );
       } else if (id === "showCost") {
         const enabled = value === "on";

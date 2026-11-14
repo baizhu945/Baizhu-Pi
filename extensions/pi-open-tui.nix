@@ -4,7 +4,7 @@ let
   piPackageDir = "${pkgs.pi-coding-agent}/lib/node_modules/pi-monorepo";
   piOpenTuiLocal = pkgs.stdenvNoCC.mkDerivation {
     pname = "pi-open-tui-local";
-    version = "0.3.11-local.1";
+    version = "0.3.11-local.2";
     src = ./pi-open-tui;
     nativeCheckInputs = [ pkgs.nodejs pkgs.typescript ];
     dontConfigure = true;

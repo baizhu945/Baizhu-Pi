@@ -1,32 +1,54 @@
 import { existsSync } from "node:fs";
 import { unlink } from "node:fs/promises";
+import { isAbsolute, resolve } from "node:path";
 import {
   type ExtensionAPI,
   type ExtensionContext,
+  getAgentDir,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
-import { getKeybindings, type TUI } from "@earendil-works/pi-tui";
+import { type Component, getKeybindings, type TUI } from "@earendil-works/pi-tui";
 import { copySessionFamily } from "./copy-session.ts";
 import { CopyableSessionSelector } from "./native-picker.ts";
 import { routeFocusedEditor, type SubmitRoutes } from "./editor.ts";
 import { type Choice, type Loader, newState, SessionPicker } from "./picker.ts";
+import { listSessionDirectories, SessionIndex } from "./session-index.ts";
 import { pathKey } from "./tree.ts";
 
+function sessionScope(manager: ExtensionContext["sessionManager"]) {
+  const cwd = manager.getCwd();
+  const dir = manager.getSessionDir();
+  if (dir && "usesDefaultSessionDir" in manager && typeof manager.usesDefaultSessionDir === "function") {
+    return { cwd, dir: resolve(dir), allProjects: manager.usesDefaultSessionDir() === true };
+  }
+  const defaultDir = resolve(SessionManager.create(cwd).getSessionDir());
+  const resolvedDir = dir ? resolve(dir) : defaultDir;
+  return { cwd, dir: resolvedDir, allProjects: resolvedDir === defaultDir };
+}
+
 export function sessionLoader(ctx: ExtensionContext): Loader {
-  const cwd = ctx.sessionManager.getCwd();
-  const dir = ctx.sessionManager.getSessionDir();
-  // Obtain the default from the public API, without copying Pi's path encoding.
-  const defaultDir = SessionManager.inMemory(cwd).getSessionDir();
+  const { cwd, dir, allProjects } = sessionScope(ctx.sessionManager);
   return (scope, progress, signal) => scope === "current"
     ? SessionManager.list(cwd, dir, progress, signal)
-    : pathKey(dir) === pathKey(defaultDir)
+    : allProjects
       ? SessionManager.listAll(progress, signal)
       : SessionManager.listAll(dir, progress, signal);
+}
+
+export function indexedSessionLoader(ctx: Pick<ExtensionContext, "sessionManager">, index: SessionIndex): Loader {
+  const { cwd, dir, allProjects } = sessionScope(ctx.sessionManager);
+  return async (scope, progress, signal) => {
+    const dirs = scope === "all" && allProjects ? await listSessionDirectories(resolve(getAgentDir(), "sessions")) : [dir];
+    const include = (session: { cwd: string }) => scope === "all" || allProjects || (!!session.cwd &&
+      (isAbsolute(session.cwd) ? resolve(session.cwd) : SessionManager.inMemory(session.cwd).getCwd()) === cwd);
+    return index.list(dirs, include, progress, signal);
+  };
 }
 
 export default function (pi: ExtensionAPI): void {
   let unsubscribe: (() => void) | undefined;
   let copiedSessionPath: string | undefined;
+  const index = new SessionIndex();
 
   pi.on("session_start", (_event, ctx) => {
     unsubscribe?.();
@@ -34,7 +56,7 @@ export default function (pi: ExtensionAPI): void {
     if (ctx.mode !== "tui") return;
     // A zero-line, immediately removed widget obtains the active TUI through
     // the public API, without replacing anybody's editor or renderer.
-    let terminal: TUI | undefined;
+    let terminal: (TUI & { getFocusedComponent?: () => Component | null }) | undefined;
     const widgetKey = "session-picker:runtime";
     ctx.ui.setWidget(widgetKey, (tui) => {
       terminal = tui;
@@ -44,7 +66,7 @@ export default function (pi: ExtensionAPI): void {
     const routes: SubmitRoutes = new WeakMap();
     unsubscribe = ctx.ui.onTerminalInput((data) => {
       if (getKeybindings().matches(data, "tui.input.submit")) {
-        routeFocusedEditor(terminal?.getFocusedComponent() ?? null, ctx.ui.getEditorText(), routes);
+        routeFocusedEditor(terminal?.getFocusedComponent?.() ?? null, ctx.ui.getEditorText(), routes);
       }
       // Do not consume keys: autocomplete, IME and other editors keep their behavior.
       return undefined;
@@ -60,6 +82,7 @@ export default function (pi: ExtensionAPI): void {
     handler: async (_args, ctx) => {
       if (ctx.mode !== "tui") { ctx.ui.notify("Session picker requires terminal UI", "warning"); return; }
       const state = newState(copiedSessionPath);
+      const load = indexedSessionLoader(ctx, index);
       const sessionId = ctx.sessionManager.getSessionId();
       const current = () => {
         try { return ctx.sessionManager.getSessionId() === sessionId; } catch { return false; }
@@ -67,7 +90,7 @@ export default function (pi: ExtensionAPI): void {
       const currentPath = ctx.sessionManager.getSessionFile();
       while (true) {
         const choice = await ctx.ui.custom<Choice>((tui, theme, keys, done) => new SessionPicker(
-          state, sessionLoader(ctx), theme, keys, () => tui.requestRender(), done, currentPath,
+          state, load, theme, keys, () => tui.requestRender(), done, currentPath,
           (path) => { copiedSessionPath = path; },
         ));
         if (!current()) return;
@@ -125,7 +148,7 @@ export default function (pi: ExtensionAPI): void {
         (progress, signal) => loader("all", progress ?? (() => {}), signal ?? new AbortController().signal),
         done, () => done(undefined), () => { done(undefined); ctx.shutdown(); },
         () => tui.requestRender(),
-        { keybindings: keys, showRenameHint: true, renameSession: async (file, name) => { if (name.trim()) SessionManager.open(file).appendSessionInfo(name.trim()); } },
+        { keybindings: keys, showRenameHint: true, renameSession: async (file, name) => { if (name?.trim()) SessionManager.open(file).appendSessionInfo(name.trim()); } },
         ctx.sessionManager.getSessionFile(),
         () => copiedSessionPath,
         (sourcePath) => { copiedSessionPath = sourcePath; },

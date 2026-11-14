@@ -9,7 +9,7 @@ let
 
   rpivAskUserQuestionLocal = pkgs.stdenvNoCC.mkDerivation {
     pname = "rpiv-ask-user-question-local";
-    version = "2.12.0-local.1";
+    version = "2.12.0-local.2";
     src = ./rpiv-ask-user-question;
     nativeBuildInputs = [ pkgs.gnutar ];
     dontConfigure = true;
@@ -26,6 +26,7 @@ let
   };
 in
 {
+  home.packages = [ pkgs.libnotify ];
   home.file.".pi/agent/extensions/rpiv-ask-user-question" = {
     source = rpivAskUserQuestionLocal;
     recursive = true;

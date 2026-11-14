@@ -12,6 +12,9 @@ let
     node ${./tests/all-plugin-audit.mjs} \
       ${pkgs.pi-coding-agent}/lib/node_modules/pi-monorepo \
       ${./extensions} ${auditDependencies}
+    node ${./tests/session-picker.test.mjs} \
+      ${pkgs.pi-coding-agent}/lib/node_modules/pi-monorepo \
+      ${./extensions/session-picker}/index.ts
     node ${./tests/permission.test.mjs} ${./extensions/permission/index.ts}
     touch "$out"
   '';

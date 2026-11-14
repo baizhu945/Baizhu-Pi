@@ -25,7 +25,7 @@ export function pathKey(path: string): string {
   try { return realpathSync(path); } catch { return resolve(path); }
 }
 
-export function buildTree(sessions: SessionInfo[]): { roots: Node[]; nodes: Map<string, Node> } {
+export function buildTree(sessions: SessionInfo[]): { roots: Node[]; nodes: Map<string, Node>; paths: Map<string, string> } {
   const paths = new Map<string, string>();
   const keyFor = (path: string) => {
     let key = paths.get(path);
@@ -70,7 +70,7 @@ export function buildTree(sessions: SessionInfo[]): { roots: Node[]; nodes: Map<
     }
   }
   roots.sort((a, b) => b.activity - a.activity);
-  return { roots, nodes };
+  return { roots, nodes, paths };
 }
 
 export function flatten(roots: Node[], expanded: Set<string>): Row[] {

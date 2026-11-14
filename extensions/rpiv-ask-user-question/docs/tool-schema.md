@@ -62,6 +62,7 @@ code. The `content[0].text` string is written for the model, not for a log.
 | `duplicate_option_label` | two options in one question share a label |
 | `no_ui` | the run has no UI (`ctx.hasUI === false`) |
 | `no_custom_ui` | the host cannot render custom UI and exposes no `select`/`input` dialogs |
+| `timeout` | the questionnaire went unanswered for 15 minutes |
 | `session_load_failed` | the dialog module failed to import (dependencies changed on disk mid-session) |
 | `stale_module_cache` | the loader cached a broken module after an earlier failed import; needs a Pi restart |
 
@@ -101,8 +102,9 @@ question is blank.
 Cancelling, and any result with neither answer segments nor a global note, both collapse
 to the single string `User declined to answer questions` so the model sees one canonical
 signal. Partial submission is allowed: unanswered questions simply contribute no segment.
-A cancelled result always reads as the decline in text; its note, if any, survives only
-in `details.globalNote`.
+An explicit cancellation uses the decline text. Any global note survives in `details.globalNote`.
+When the 15-minute timeout expires, the tool reports that the user did not respond and
+asks the model to decide whether and how to continue using its own judgment.
 
 ## Event contract
 

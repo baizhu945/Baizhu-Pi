@@ -156,6 +156,20 @@ await test('RPC cancelled dialogs stop without recording a user decline or later
   await assert.rejects(pending);
 });
 const ask = await load('rpiv-ask-user-question/ask-user-question.ts');
+function controlAskTimers(t) {
+  const set = globalThis.setTimeout, clear = globalThis.clearTimeout;
+  const pending = new Map();
+  t.mock.method(globalThis, 'setTimeout', (callback, delay, ...args) => {
+    if (delay !== ask.ANSWER_TIMEOUT_MS) return set(callback, delay, ...args);
+    const handle = {};
+    pending.set(handle, () => callback(...args));
+    return handle;
+  });
+  t.mock.method(globalThis, 'clearTimeout', handle => {
+    if (!pending.delete(handle)) clear(handle);
+  });
+  return pending;
+}
 await test('ask tool checks pre-abort and balances concurrent RPC blocked events', async () => {
   const h = registry(); ask.registerAskUserQuestionTool(h.pi);
   const events = []; h.pi.events.on('rpiv:ask-user:blocked', event => events.push(event.active));
@@ -172,6 +186,62 @@ await test('ask tool checks pre-abort and balances concurrent RPC blocked events
   releases[1](); await second;
   assert.deepEqual(events, [true, false]);
   await h.emit('session_shutdown');
+});
+await test('ask tool notifies once and returns a model-facing timeout even if the RPC host hangs', async t => {
+  assert.equal(ask.ANSWER_TIMEOUT_MS, 900_000);
+  const timers = controlAskTimers(t);
+  const h = registry();
+  const notifications = [], events = [];
+  h.pi.exec = (...args) => { notifications.push(args); return new Promise(() => {}); };
+  h.pi.events.on('rpiv:ask-user:blocked', event => events.push(event.active));
+  ask.registerAskUserQuestionTool(h.pi);
+  const tool = h.tools.get('ask_user_question');
+  let reply, opts, dialogs = 0;
+  const ctx = { hasUI: true, mode: 'rpc', ui: {
+    select(_title, choices, options) {
+      dialogs++; opts = options;
+      return new Promise(resolve => { reply = () => resolve(choices[0]); });
+    }, input() { assert.fail('late answer opened a second dialog'); },
+  } };
+  assert.equal((await tool.execute('invalid', { questions: [] }, undefined, undefined, ctx)).details.error, 'no_questions');
+  assert.equal((await tool.execute('headless', questions, undefined, undefined, { ...ctx, hasUI: false })).details.error, 'no_ui');
+  assert.equal(notifications.length, 0);
+  const pending = tool.execute('timeout', { questions: [...questions.questions, { ...questions.questions[0], question: 'Second question?' }] }, undefined, undefined, ctx);
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0][0], 'notify-send');
+  assert.match(notifications[0][1].join(' '), /Pi is waiting for your input/);
+  assert(opts.timeout > 899_000 && opts.timeout <= 900_000);
+  assert.equal(timers.size, 1);
+  timers.values().next().value();
+  const result = await pending;
+  assert.deepEqual(result.details, { answers: [], cancelled: true, error: 'timeout' });
+  assert.match(result.content[0].text, /did not respond within 15 minutes.*own judgment.*whether to continue and which approach/i);
+  assert(opts.signal.aborted);
+  assert.deepEqual(events, [true, false]);
+  assert.equal(timers.size, 0);
+  reply(); await flush();
+  assert.equal(dialogs, 1);
+
+  h.pi.exec = async () => { throw new Error('notify-send unavailable'); };
+  const answered = tool.execute('answered', questions, undefined, undefined, ctx);
+  reply();
+  assert.equal((await answered).details.answers[0].answer, 'One');
+  assert.equal(timers.size, 0);
+  const switched = assert.rejects(tool.execute('switch', questions, undefined, undefined, ctx), /session change/);
+  await h.emit('session_before_switch');
+  await switched;
+  assert.equal(timers.size, 0);
+  assert.deepEqual(events, [true, false, true, false, true, false]);
+  await h.emit('session_shutdown');
+});
+await test('RPC options share the deadline across native and custom-answer dialogs', async () => {
+  const timeouts = [];
+  let remaining = 900_000;
+  await rpc.runRpcQuestionnaire({
+    select: async (_title, choices, opts) => { timeouts.push(opts.timeout); remaining -= 100_000; return choices[2]; },
+    input: async (_title, _placeholder, opts) => { timeouts.push(opts.timeout); return 'custom'; },
+  }, questions, undefined, () => remaining);
+  assert.deepEqual(timeouts, [900_000, 800_000]);
 });
 await test('TUI cancellation removes its hidden questionnaire rather than another overlay', async () => {
   const h = registry(); ask.registerAskUserQuestionTool(h.pi);
@@ -200,6 +270,42 @@ await test('TUI cancellation removes its hidden questionnaire rather than anothe
   assert.equal(other.isFocused(), true, 'unrelated dialog remains mounted and focused');
   assert.equal(rawInput, undefined);
   other.hide(); await h.emit('session_shutdown');
+});
+await test('TUI expiry closes the questionnaire, removes the input hook and reports timeout', async t => {
+  const timers = controlAskTimers(t);
+  const h = registry(); ask.registerAskUserQuestionTool(h.pi);
+  const ui = new tui.TuiMainScreen({ columns: 80, rows: 30, hideCursor() {}, write() {} });
+  ui.requestRender = () => {};
+  const events = [];
+  h.pi.events.on('rpiv:ask-user:blocked', event => events.push(event.active));
+  let rawInput, owned, component, closed = 0;
+  const ctx = { hasUI: true, mode: 'tui', ui: { notify() {}, onTerminalInput(callback) { rawInput = callback; return () => { rawInput = undefined; }; },
+    custom(factory, opts) { return new Promise(resolve => {
+      component = factory(ui, theme, tui.getKeybindings(), value => { closed++; owned.hide(); resolve(value); });
+      owned = ui.showOverlay(component);
+      opts.onHandle(owned);
+    }); },
+  } };
+  const tool = h.tools.get('ask_user_question');
+  const request = tool.execute('tui-timeout', questions, undefined, undefined, ctx);
+  await flush();
+  assert(owned.isFocused());
+  timers.values().next().value();
+  assert.equal((await request).details.error, 'timeout');
+  assert.equal(closed, 1);
+  assert.equal(owned.isFocused(), false);
+  assert.equal(rawInput, undefined);
+  assert.equal(timers.size, 0);
+  assert.deepEqual(events, [true, false]);
+
+  const cancelled = tool.execute('tui-escape', questions, undefined, undefined, ctx);
+  await flush();
+  component.handleInput('\x1b');
+  const result = await cancelled;
+  assert.equal(result.details.error, undefined);
+  assert.equal(result.content[0].text, 'User declined to answer questions');
+  assert.equal(timers.size, 0);
+  await h.emit('session_shutdown');
 });
 await test('Fusion private RPC children never misreport transport cancellation as human decline', async () => {
   const previous = process.env.UNIPI_FUSION_CHILD; process.env.UNIPI_FUSION_CHILD = '1';
@@ -460,6 +566,27 @@ await test('Open TUI header fits every narrow and invalid terminal width', () =>
   }
 });
 const openState = await load(openTuiRoot + 'state.ts');
+await test('Open TUI renders the updated parent plus child cost in the lower-right footer', async () => {
+  const { installFooter } = await load(openTuiRoot + 'footer.ts');
+  const config = { ...openConfig.DEFAULT_CONFIG, inlineFooter: false,
+    footerSegments: { ...openConfig.DEFAULT_CONFIG.footerSegments, context: false, tokens: false,
+      cost: true, extensionStatuses: false } };
+  const sessionManager = sdk.SessionManager.inMemory(scratch);
+  const usage = total => ({ input: 20, output: 0, cacheRead: 10, cacheWrite: 0, cost: { total } });
+  sessionManager.appendMessage({ role: 'assistant', usage: usage(0.125) });
+  let footer;
+  const ctx = { sessionManager, ui: { setFooter(factory) {
+    footer = factory({ requestRender() {} }, theme, { onBranchChange: () => () => {},
+      getExtensionStatuses: () => new Map() });
+  } } };
+  installFooter(ctx, openState.createInitialState, () => config, () => ({ model: 'fixture' }),
+    { setRequestRender() {}, scheduleGitRefresh() {} });
+  assert.match(footer.render(100)[1], /\$0\.125$/);
+  sessionManager.appendUsage('subagent', 'Subagents', 'total', usage(0.25));
+  assert.match(footer.render(100)[1], /\$0\.375$/);
+  assert.equal(openState.getUsageTotals(ctx).latestCacheHitRate, (10 / 30) * 100);
+  footer.dispose();
+});
 await test('Open TUI usage cache belongs to the current manager even when entry IDs match', () => {
   const context = input => ({ sessionManager: { getEntries: () => [{ type: 'message', id: 'same', timestamp: 0,
     message: { role: 'assistant', usage: { input, output: 0, cacheRead: 0, cacheWrite: 0 } } }] } });

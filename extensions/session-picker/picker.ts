@@ -25,7 +25,8 @@ export class SessionPicker implements Component, Focusable {
   private input = new Input();
   private sessions: SessionInfo[] = [];
   private rows: Row[] = [];
-  private nodes = new Map<string, Node>();
+  private view?: { snapshot: SessionInfo[]; named: boolean; sessions: SessionInfo[]; tree: ReturnType<typeof buildTree> };
+  private rowIndices = new Map<string, number>();
   private cache = new Map<Scope, SessionInfo[]>();
   private abort?: AbortController;
   private epoch = 0;
@@ -58,29 +59,36 @@ export class SessionPicker implements Component, Focusable {
   getSelectedPath(): string | undefined { return this.selectedRow()?.node.session.path; }
   getRows(): readonly Row[] { return this.rows; }
 
+  private selectedIndex(): number {
+    return this.rowIndices.get(this.state.selected ?? "") ?? -1;
+  }
+
   private selectedRow(): Row | undefined {
-    return this.rows.find(row => row.node.key === this.state.selected);
+    return this.rows[this.selectedIndex()];
   }
 
   private rebuild(snapshot: SessionInfo[] = this.sessions): void {
-    const sessions = this.state.named ? snapshot.filter(session => session.name?.trim()) : snapshot;
-    const tree = buildTree(sessions);
+    if (this.view?.snapshot !== snapshot || this.view.named !== this.state.named) {
+      const sessions = this.state.named ? snapshot.filter(session => session.name?.trim()) : snapshot;
+      this.view = { snapshot, named: this.state.named, sessions, tree: buildTree(sessions) };
+    }
+    const { sessions, tree } = this.view;
     if (this.status.startsWith("Regex search")) this.status = "";
     let rows: Row[];
     try {
       rows = this.state.sort === "threaded" && !this.state.query.trim()
         ? flatten(tree.roots, this.state.expanded)
-        : search(sessions, this.state.query, this.state.sort).map(session => ({ node: tree.nodes.get(pathKey(session.path))!, prefix: "" }));
+        : search(sessions, this.state.query, this.state.sort).map(session => ({ node: tree.nodes.get(tree.paths.get(session.path)!)!, prefix: "" }));
     } catch (error) {
       this.status = error instanceof Error ? error.message : String(error);
       rows = [];
     }
     let key = this.touched ? this.state.selected : undefined;
-    const visible = new Set(rows.map(row => row.node.key));
-    while (key && !visible.has(key)) key = tree.nodes.get(key)?.parent?.key;
+    const rowIndices = new Map(rows.map((row, index) => [row.node.key, index]));
+    while (key && !rowIndices.has(key)) key = tree.nodes.get(key)?.parent?.key;
     // Commit only after the entire new view has been built successfully.
-    this.nodes = tree.nodes;
     this.rows = rows;
+    this.rowIndices = rowIndices;
     this.state.selected = key ?? rows[0]?.node.key;
   }
 
@@ -126,15 +134,15 @@ export class SessionPicker implements Component, Focusable {
   }
 
   private choose(kind: NonNullable<Choice>["kind"]): void {
-    const session = this.selectedRow()?.node.session;
-    if (!session) return;
-    if (kind === "delete" && pathKey(session.path) === this.currentKey) {
+    const node = this.selectedRow()?.node;
+    if (!node) return;
+    if (kind === "delete" && node.key === this.currentKey) {
       this.status = "Cannot delete the currently active session";
       this.requestRender();
       return;
     }
     this.dispose();
-    this.done({ kind, path: session.path, name: session.name });
+    this.done({ kind, path: node.session.path, name: node.session.name });
   }
 
   handleInput(data: string): void {
@@ -174,6 +182,8 @@ export class SessionPicker implements Component, Focusable {
       this.state.named = !this.state.named;
     } else if (this.kb.matches(data, "app.session.togglePath")) {
       this.state.showPath = !this.state.showPath;
+      this.requestRender();
+      return;
     } else if (this.kb.matches(data, "app.session.rename")) {
       this.choose("rename"); return;
     } else if (this.kb.matches(data, "app.session.delete") || (!this.state.query && this.kb.matches(data, "app.session.deleteNoninvasive"))) {
@@ -189,17 +199,24 @@ export class SessionPicker implements Component, Focusable {
         this.state.selected = node.key;
       }
     } else {
-      const index = Math.max(0, this.rows.findIndex(row => row.node.key === this.state.selected));
+      const index = Math.max(0, this.selectedIndex());
       let step = 0;
       if (this.kb.matches(data, "tui.select.up")) step = -1;
       else if (this.kb.matches(data, "tui.select.down")) step = 1;
       else if (this.kb.matches(data, "tui.select.pageUp")) step = -10;
       else if (this.kb.matches(data, "tui.select.pageDown")) step = 10;
-      if (step) this.state.selected = this.rows[Math.max(0, Math.min(this.rows.length - 1, index + step))]?.node.key;
-      else {
-        this.input.handleInput(data);
-        this.state.query = this.input.getValue();
+      if (step) {
+        this.state.selected = this.rows[Math.max(0, Math.min(this.rows.length - 1, index + step))]?.node.key;
+        this.requestRender();
+        return;
       }
+      this.input.handleInput(data);
+      const query = this.input.getValue();
+      if (query === this.state.query) {
+        this.requestRender();
+        return;
+      }
+      this.state.query = query;
     }
     this.rebuild();
     this.requestRender();
@@ -213,7 +230,7 @@ export class SessionPicker implements Component, Focusable {
       ...this.input.render(width),
       "",
     ];
-    const index = Math.max(0, this.rows.findIndex(row => row.node.key === this.state.selected));
+    const index = Math.max(0, this.selectedIndex());
     const start = Math.max(0, Math.min(index - 5, this.rows.length - 10));
     for (const row of this.rows.slice(start, start + 10)) {
       const { session } = row.node;

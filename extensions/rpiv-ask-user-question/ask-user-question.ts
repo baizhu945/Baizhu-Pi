@@ -65,11 +65,11 @@ function rejectWithoutUi() {
 }
 
 /** Sequential native-dialog walker for RPC hosts; brackets it with the blocked-event pair + terminal bell. */
-async function runRpcPath(pi: ExtensionAPI, ui: DialogUI, typed: QuestionParams, signal?: AbortSignal) {
-	emitAskUserBlockedEvent(pi, true);
+async function runRpcPath(pi: ExtensionAPI, ui: DialogUI, typed: QuestionParams, signal: AbortSignal, remainingTime: () => number) {
 	try {
+		emitAskUserBlockedEvent(pi, true);
 		emitTerminalAttention();
-		return buildQuestionnaireResponse(await runRpcQuestionnaire(ui, typed, signal), typed);
+		return await resolveRpcResult(ui, typed, signal, remainingTime);
 	} finally {
 		emitAskUserBlockedEvent(pi, false);
 	}
@@ -77,6 +77,9 @@ async function runRpcPath(pi: ExtensionAPI, ui: DialogUI, typed: QuestionParams,
 
 /** Canonical tool name — single source of truth shared with the reconcile module. */
 export const ASK_USER_QUESTION_TOOL_NAME = "ask_user_question";
+export const ANSWER_TIMEOUT_MS = 15 * 60 * 1000;
+
+const TIMEOUT_MESSAGE = "The user did not respond within 15 minutes. Use your own judgment to decide whether to continue and which approach to take. If you continue, proceed with a reasonable assumption.";
 
 const ERROR_NO_UI = "Error: UI is not available in this session. The user did not see the questions; ask through the interactive lead or parent session.";
 
@@ -110,6 +113,30 @@ function emitTerminalAttention(): void {
 		if (process.stdout.isTTY) process.stdout.write(BEL);
 	} catch {
 		// Terminal attention is best effort; the questionnaire must still proceed.
+	}
+}
+
+async function notifyDesktop(pi: ExtensionAPI): Promise<void> {
+	try {
+		await pi.exec("notify-send", ["--app-name=Pi", "Pi is waiting for your input", "Open the Pi session to answer."], { timeout: 5000 });
+	} catch {
+		// Notification delivery is best effort. The dialog can still be answered.
+	}
+}
+
+// Also release the tool if a UI host never settles its pending dialog promise.
+async function waitForDialog<T>(open: () => Promise<T>, signal: AbortSignal): Promise<T> {
+	signal.throwIfAborted();
+	const { promise, resolve, reject } = Promise.withResolvers<T>();
+	const onAbort = () => reject(signal.reason);
+	signal.addEventListener("abort", onAbort, { once: true });
+	try {
+		try { void open().then(resolve, reject); } catch (error) { reject(error); }
+		const result = await promise;
+		signal.throwIfAborted();
+		return result;
+	} finally {
+		signal.removeEventListener("abort", onAbort);
 	}
 }
 
@@ -204,7 +231,7 @@ function makeSessionFactory(config: {
 	sessionRef: SessionRef;
 	overlayHandleRef: OverlayHandleRef;
 	Session: SessionModule["QuestionnaireSession"];
-	signal?: AbortSignal;
+	signal: AbortSignal;
 }) {
 	const { ctx, typed, itemsByTab, collapseKey, canReopenWhileHidden, sessionRef, Session } = config;
 	return (
@@ -213,7 +240,7 @@ function makeSessionFactory(config: {
 		keybindings: import("./state/questionnaire-session.js").QuestionnaireSessionConfig["keybindings"],
 		done: (result: QuestionnaireResult) => void,
 	): import("./state/questionnaire-session.js").QuestionnaireSessionComponent => {
-		config.signal?.throwIfAborted();
+		config.signal.throwIfAborted();
 		const session = new Session({
 			tui,
 			theme,
@@ -236,12 +263,14 @@ function makeSessionFactory(config: {
 						import("@earendil-works/pi-coding-agent"),
 						import("./state/external-editor.js"),
 					]);
+					config.signal.throwIfAborted();
 					const editorCommand = SettingsManager.create(ctx.cwd, undefined, {
 						projectTrusted: ctx.isProjectTrusted(),
 					}).getExternalEditorCommand();
 					if (!editorCommand) throw new Error("No external editor command is configured");
-					return await editWithExternalEditor(tui, editorCommand, value);
+					return await editWithExternalEditor(tui, editorCommand, value, config.signal);
 				} catch (error) {
+					if (config.signal.aborted) return undefined;
 					const message = error instanceof Error ? error.message : String(error);
 					ctx.ui.notify(`${t("editor.failed", "External editor failed")}: ${message}`, "error");
 					return undefined;
@@ -261,11 +290,16 @@ function makeSessionFactory(config: {
  * that predate ctx.mode land here: run the dialog walker when the host has the
  * primitives; otherwise tell the model the user never saw the questions.
  */
-async function resolveUndefinedResult(ctx: ExtensionContext, typed: QuestionParams, signal?: AbortSignal) {
+async function resolveUndefinedResult(ctx: ExtensionContext, typed: QuestionParams, signal: AbortSignal, remainingTime: () => number) {
 	if (hasDialogUI(ctx.ui)) {
-		return buildQuestionnaireResponse(await runRpcQuestionnaire(ctx.ui, typed, signal), typed);
+		return resolveRpcResult(ctx.ui, typed, signal, remainingTime);
 	}
 	return buildToolResult(ERROR_NO_CUSTOM_UI, { answers: [], cancelled: true, error: "no_custom_ui" });
+}
+
+async function resolveRpcResult(ui: DialogUI, typed: QuestionParams, signal: AbortSignal, remainingTime: () => number) {
+	const result = await waitForDialog(() => runRpcQuestionnaire(ui, typed, signal, remainingTime), signal);
+	return buildQuestionnaireResponse(result, typed);
 }
 
 /**
@@ -302,7 +336,80 @@ export const DEFAULT_PROMPT_GUIDELINES: string[] = [
 	'Custom answers are automatic; do not add "Other" or "Type something." options. Put a recommended choice first with "(Recommended)".',
 ];
 
-export const DEFAULT_TOOL_DESCRIPTION = "Ask for missing requirements, preferences, or decisions. Use multiSelect for multiple choices; options[].preview accepts markdown for single-select comparisons. Users may enter a custom answer or cancel with Esc.";
+export const DEFAULT_TOOL_DESCRIPTION = "Ask for missing requirements, preferences, or decisions. Use multiSelect for multiple choices; options[].preview accepts markdown for single-select comparisons. Users may enter a custom answer or cancel with Esc. The question times out after 15 minutes.";
+
+async function runTuiPath(pi: ExtensionAPI, ctx: ExtensionContext, typed: QuestionParams, signal: AbortSignal, remainingTime: () => number) {
+	const itemsByTab: WrappingSelectItem[][] = typed.questions.map((q) => buildItemsForQuestion(q));
+
+	// Lazy — QuestionnaireSession pulls the ~560ms view/TUI render graph;
+	// load it only when the tool runs, not at extension registration.
+	const sessionLoad = await waitForDialog(loadQuestionnaireSession, signal);
+	if (!sessionLoad.ok) {
+		return buildToolResult(sessionLoad.message, { answers: [], cancelled: true, error: sessionLoad.error });
+	}
+	const { QuestionnaireSession } = sessionLoad.module;
+	// Resolve the collapse/expand key spec from config. Default is `ctrl+]`; users
+	// with non-US layouts (e.g. Latin American, where `]` is shifted) can override
+	// via the `collapseKey` config field. `resolveCollapseKey` also accepts the
+	// sentinel value `"off"` to disable the shortcut entirely.
+	const collapseKey = resolveCollapseKey(loadConfig());
+
+	// Capture the overlay handle so the session can call `setHidden()` when the
+	// user toggles collapse, and register a raw terminal input listener for the
+	// same key so the toggle still works while the overlay is hidden (pi-tui does
+	// not route input to a hidden overlay's `component.handleInput`).
+	const sessionRef: SessionRef = { current: null };
+	const overlayHandleRef: OverlayHandleRef = { current: undefined };
+	const removeOverlayInputListener = registerCollapseKeyListener(ctx, collapseKey, sessionRef, overlayHandleRef);
+	// Hiding the overlay is only reversible through the raw listener above, so
+	// the session may emit `setHidden` only when it was actually registered;
+	// otherwise collapse falls back to the visible one-line row.
+	const canReopenWhileHidden = removeOverlayInputListener !== undefined;
+	const onAbort = () => { if (overlayHandleRef.current) sessionRef.current?.cancel(); };
+	signal.addEventListener("abort", onAbort, { once: true });
+
+	try {
+		emitAskUserBlockedEvent(pi, true);
+		emitTerminalAttention();
+		const result = await waitForDialog(() => ctx.ui.custom<QuestionnaireResult>(
+			makeSessionFactory({
+				ctx,
+				typed,
+				itemsByTab,
+				collapseKey,
+				canReopenWhileHidden,
+				sessionRef,
+				overlayHandleRef,
+				Session: QuestionnaireSession,
+				signal,
+			}),
+			{
+				overlay: true,
+				overlayOptions: {
+					anchor: "bottom-center",
+					width: "100%",
+					maxHeight: "100%",
+					margin: { left: 0, right: 0, bottom: 0 },
+				},
+				onHandle: (handle) => {
+					overlayHandleRef.current = handle;
+					sessionRef.current?.setOverlayHandle(handle);
+					if (signal.aborted) sessionRef.current?.cancel();
+				},
+			},
+		), signal);
+
+		if (result === undefined) {
+			return await resolveUndefinedResult(ctx, typed, signal, remainingTime);
+		}
+
+		return buildQuestionnaireResponse(result, typed);
+	} finally {
+		signal.removeEventListener("abort", onAbort);
+		removeOverlayInputListener?.();
+		emitAskUserBlockedEvent(pi, false);
+	}
+}
 
 export function registerAskUserQuestionTool(pi: ExtensionAPI): void {
 	const activeRequests = new Set<AbortController>();
@@ -320,112 +427,38 @@ export function registerAskUserQuestionTool(pi: ExtensionAPI): void {
 		parameters: QuestionParamsSchema,
 
 		async execute(_toolCallId, params, callerSignal, _onUpdate, ctx) {
+			callerSignal?.throwIfAborted();
+			// Normalize once so validation, the UI, and the prompt event use the same text.
+			const typed = normalizeQuestionParams(params as unknown as QuestionParams);
+			if (!canAskUser(ctx)) return rejectWithoutUi();
+			const validation = validateQuestionnaire(typed);
+			if (!validation.ok) {
+				return buildToolResult(validation.message, { answers: [], cancelled: true, error: validation.error });
+			}
+
 			const controller = new AbortController();
 			activeRequests.add(controller);
 			const signal = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal;
+			const timeout = new Error("Questionnaire timed out");
+			const deadline = performance.now() + ANSWER_TIMEOUT_MS;
+			const remainingTime = () => Math.max(1, Math.ceil(deadline - performance.now()));
+			const timer = setTimeout(() => controller.abort(timeout), ANSWER_TIMEOUT_MS);
 			try {
-			signal?.throwIfAborted();
-			// Line-terminator normalization runs once here, ahead of validation, so
-			// every downstream consumer — validator, TUI, RPC walker, envelope, prompt
-			// event — sees the same clean text (#192).
-			const typed = normalizeQuestionParams(params as unknown as QuestionParams);
-			if (!canAskUser(ctx)) return rejectWithoutUi();
-
-			const validation = validateQuestionnaire(typed);
-			if (!validation.ok) {
-				return buildToolResult(validation.message, {
-					answers: [],
-					cancelled: true,
-					error: validation.error,
-				});
-			}
-
-			// Emit event for external listeners (e.g., notification plugins)
-			emitAskUserPromptEvent(pi, typed);
-
-			// RPC hosts (VSCode pendant, ACP clients like Zed/Paseo — issue #78):
-			// ui.custom() cannot render there, but the select/input dialog
-			// sub-protocol works. Hosts that advertise ctx.mode (pi ≥0.79) route to
-			// the sequential dialog walker up front, skipping the TUI render-graph
-			// import entirely; RPC builds that predate ctx.mode are caught by the
-			// custom()-resolved-undefined backstop below. See ./rpc-fallback.ts.
-			if ((ctx as { mode?: string }).mode === "rpc" && hasDialogUI(ctx.ui)) {
-				return runRpcPath(pi, ctx.ui, typed, signal);
-			}
-
-			const itemsByTab: WrappingSelectItem[][] = typed.questions.map((q) => buildItemsForQuestion(q));
-
-			// Lazy — QuestionnaireSession pulls the ~560ms view/TUI render graph;
-			// load it only when the tool runs, not at extension registration.
-			const sessionLoad = await loadQuestionnaireSession();
-			signal?.throwIfAborted();
-			if (!sessionLoad.ok) {
-				return buildToolResult(sessionLoad.message, { answers: [], cancelled: true, error: sessionLoad.error });
-			}
-			const { QuestionnaireSession } = sessionLoad.module;
-			// Resolve the collapse/expand key spec from config. Default is `ctrl+]`; users
-			// with non-US layouts (e.g. Latin American, where `]` is shifted) can override
-			// via the `collapseKey` config field. `resolveCollapseKey` also accepts the
-			// sentinel value `"off"` to disable the shortcut entirely.
-			const collapseKey = resolveCollapseKey(loadConfig());
-
-			// Capture the overlay handle so the session can call `setHidden()` when the
-			// user toggles collapse, and register a raw terminal input listener for the
-			// same key so the toggle still works while the overlay is hidden (pi-tui does
-			// not route input to a hidden overlay's `component.handleInput`).
-			const sessionRef: SessionRef = { current: null };
-			const overlayHandleRef: OverlayHandleRef = { current: undefined };
-			const removeOverlayInputListener = registerCollapseKeyListener(ctx, collapseKey, sessionRef, overlayHandleRef);
-			// Hiding the overlay is only reversible through the raw listener above, so
-			// the session may emit `setHidden` only when it was actually registered;
-			// otherwise collapse falls back to the visible one-line row.
-			const canReopenWhileHidden = removeOverlayInputListener !== undefined;
-			const onAbort = () => { if (overlayHandleRef.current) sessionRef.current?.cancel(); };
-			signal?.addEventListener("abort", onAbort, { once: true });
-
-			emitAskUserBlockedEvent(pi, true);
-			try {
-				emitTerminalAttention();
-				const result = await ctx.ui.custom<QuestionnaireResult>(
-					makeSessionFactory({
-						ctx,
-						typed,
-						itemsByTab,
-						collapseKey,
-						canReopenWhileHidden,
-						sessionRef,
-						overlayHandleRef,
-						Session: QuestionnaireSession,
-						signal,
-					}),
-					{
-						overlay: true,
-						overlayOptions: {
-							anchor: "bottom-center",
-							width: "100%",
-							maxHeight: "100%",
-							margin: { left: 0, right: 0, bottom: 0 },
-						},
-						onHandle: (handle) => {
-							overlayHandleRef.current = handle;
-							sessionRef.current?.setOverlayHandle(handle);
-							if (signal.aborted) sessionRef.current?.cancel();
-						},
-					},
-				);
-				signal?.throwIfAborted();
-
-				if (result === undefined) {
-					return resolveUndefinedResult(ctx, typed, signal);
+				emitAskUserPromptEvent(pi, typed);
+				signal.throwIfAborted();
+				void notifyDesktop(pi);
+				// RPC hosts expose native select/input dialogs in place of custom UI.
+				if (ctx.mode === "rpc" && hasDialogUI(ctx.ui)) {
+					return await runRpcPath(pi, ctx.ui, typed, signal, remainingTime);
 				}
-
-				return buildQuestionnaireResponse(result, typed);
+				return await runTuiPath(pi, ctx, typed, signal, remainingTime);
+			} catch (error) {
+				if (error !== timeout) throw error;
+				return buildToolResult(TIMEOUT_MESSAGE, { answers: [], cancelled: true, error: "timeout" });
 			} finally {
-				signal?.removeEventListener("abort", onAbort);
-				removeOverlayInputListener?.();
-				emitAskUserBlockedEvent(pi, false);
+				clearTimeout(timer);
+				activeRequests.delete(controller);
 			}
-			} finally { activeRequests.delete(controller); }
 		},
 	});
 

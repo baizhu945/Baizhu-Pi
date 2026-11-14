@@ -1,7 +1,8 @@
 // Run with: node tests/session-picker.test.mjs <Pi package directory>
 // Tests use Pi's actual extension loader and public TUI API; no model calls.
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, realpathSync } from 'node:fs';
+import fs, { appendFileSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, utimesSync, writeFileSync, symlinkSync, realpathSync, statSync } from 'node:fs';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
@@ -19,6 +20,17 @@ const kb = new KeybindingsManager();
 tui.setKeybindings(kb);
 const theme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: text => text };
 const extension = process.argv[3] ?? fileURLToPath(new URL('../extensions/session-picker/index.ts', import.meta.url));
+const { createJiti } = createRequire(path.join(packageDir, 'package.json'))('jiti');
+const jiti = createJiti(import.meta.url, { fsCache: false, alias: {
+  '@earendil-works/pi-coding-agent': path.join(packageDir, 'dist/index.js'),
+  '@earendil-works/pi-tui': path.join(packageDir, 'node_modules/@earendil-works/pi-tui/dist/index.js'),
+} });
+const { SessionIndex } = await jiti.import(path.join(path.dirname(extension), 'session-index.ts'));
+const { indexedSessionLoader } = await jiti.import(extension);
+const createReadStream = fs.createReadStream;
+const openedLogs = [];
+fs.createReadStream = (file, ...args) => { openedLogs.push(file); return createReadStream(file, ...args); };
+syncBuiltinESMExports();
 const loader = new sdk.DefaultResourceLoader({ cwd: temp, agentDir: process.env.PI_CODING_AGENT_DIR, settingsManager: sdk.SettingsManager.inMemory(), noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, additionalExtensionPaths: [extension] });
 await loader.reload();
 assert.deepEqual(loader.getExtensions().errors, []);
@@ -30,7 +42,7 @@ mkdirSync(dir);
 let Picker;
 await ext.commands.get('session-picker').handler('', {
   mode: 'tui',
-  sessionManager: { getCwd: () => temp, getSessionDir: () => dir, getSessionFile: () => undefined },
+  sessionManager: { getCwd: () => temp, getSessionDir: () => dir, getSessionFile: () => undefined, getSessionId: () => 'initial-test' },
   ui: { async custom(factory) {
     const component = await factory({ requestRender() {} }, theme, kb, () => {});
     Picker = component.constructor;
@@ -290,7 +302,7 @@ await test('real session files resume a child through the command context after 
   let screenOpen = false, resumed;
   await ext.commands.get('session-picker').handler('', {
     mode: 'tui',
-    sessionManager: { getCwd: () => temp, getSessionDir: () => dir, getSessionFile: () => parentPath },
+    sessionManager: { getCwd: () => temp, getSessionDir: () => dir, getSessionFile: () => parentPath, getSessionId: () => 'integration-parent' },
     async switchSession(file) { assert.equal(screenOpen, false); resumed = file; return { cancelled: false }; },
     ui: {
       notify(text) { assert.fail(text); },
@@ -310,6 +322,115 @@ await test('real session files resume a child through the command context after 
     },
   });
   assert.equal(resumed, childPath);
+});
+const makeLog = (id, cwd, text, parentSession) => {
+  const timestamp = '2026-01-01T00:00:00.000Z';
+  return [
+    { type: 'session', version: sdk.CURRENT_SESSION_VERSION, id, cwd, timestamp, parentSession },
+    { type: 'message', id: `${id}-user`, parentId: null, timestamp, message: { role: 'user', content: [{ type: 'text', text }], timestamp: Date.parse(timestamp) } },
+    { type: 'message', id: `${id}-tool`, parentId: `${id}-user`, timestamp, message: { role: 'toolResult', content: [{ type: 'text', text: 'not searchable' }], timestamp: Date.parse(timestamp) } },
+  ].map(entry => JSON.stringify(entry)).join('\n') + '\n';
+};
+const readSessions = (load, scope = 'current') => load(scope, () => {}, new AbortController().signal);
+const byPath = sessions => [...sessions].sort((a, b) => a.path.localeCompare(b.path));
+
+await test('the index reads only new or revised logs across opens and process lifetimes', async () => {
+  const shared = path.join(temp, 'indexed-sessions'); mkdirSync(shared);
+  const main = path.join(shared, 'main.jsonl');
+  const nested = path.join(shared, 'child.jsonl');
+  const external = path.join(shared, 'external.jsonl');
+  const broken = path.join(shared, 'broken.jsonl');
+  writeFileSync(main, makeLog('main', temp, 'first text'));
+  writeFileSync(nested, makeLog('child', temp, 'needle in folded child', main));
+  writeFileSync(external, makeLog('external', path.join(temp, 'other-project'), 'other text'));
+  writeFileSync(broken, 'incomplete JSON\n');
+  const ctx = { sessionManager: sdk.SessionManager.create(temp, shared) };
+  const index = new SessionIndex();
+  const load = indexedSessionLoader(ctx, index);
+  const expected = byPath(await sdk.SessionManager.list(temp, shared));
+  const opened = openedLogs;
+  opened.length = 0;
+  try {
+    assert.deepEqual(byPath(await readSessions(load)), expected);
+    assert.deepEqual(new Set(opened.splice(0)), new Set([main, nested, external, broken]));
+    assert.deepEqual(byPath(await readSessions(load)), expected);
+    assert.equal((await readSessions(load, 'all')).length, 3);
+    const fromDisk = indexedSessionLoader(ctx, new SessionIndex());
+    assert.deepEqual(byPath(await readSessions(fromDisk)), expected);
+    assert.deepEqual(opened, []);
+
+    appendFileSync(main, JSON.stringify({ type: 'session_info', name: 'Renamed parent' }) + '\n');
+    appendFileSync(nested, JSON.stringify({ type: 'message', timestamp: '2026-02-01T00:00:00.000Z', message: { role: 'assistant', content: 'later reply' } }) + '\n');
+    unlinkSync(external);
+    const newcomer = path.join(shared, 'new-child.jsonl');
+    writeFileSync(newcomer, makeLog('new-child', temp, 'new child', nested));
+    const revised = await readSessions(load, 'all');
+    assert.deepEqual(new Set(opened.splice(0)), new Set([main, nested, newcomer]));
+    assert.equal(revised.length, 3);
+    const { component } = await picker(revised);
+    assert.deepEqual(ids(component), ['main']);
+    assert.equal(component.getRows()[0].node.session.name, 'Renamed parent');
+    component.handleInput(RIGHT);
+    assert.deepEqual(ids(component), ['main', 'child', 'new-child']);
+    component.handleInput('"later reply"');
+    assert.deepEqual(ids(component), ['child']);
+    component.dispose();
+
+    const before = statSync(newcomer);
+    writeFileSync(newcomer, readFileSync(newcomer, 'utf8').replace('new child', 'old child'));
+    utimesSync(newcomer, before.atime, before.mtime);
+    assert.equal((await readSessions(load)).find(info => info.path === newcomer).firstMessage, 'old child');
+    assert.deepEqual(opened.splice(0), [newcomer]);
+    const replacement = path.join(shared, 'replacement.tmp');
+    writeFileSync(replacement, makeLog('new-child', temp, 'own root'));
+    renameSync(replacement, newcomer);
+    assert.equal((await readSessions(load)).find(info => info.path === newcomer).parentSessionPath, undefined);
+    assert.deepEqual(opened.splice(0), [newcomer]);
+
+    unlinkSync(main);
+    const withoutParent = await readSessions(load);
+    assert.deepEqual(opened, []);
+    const orphan = await picker(withoutParent);
+    assert.deepEqual(new Set(ids(orphan.component)), new Set(['child', 'new-child']));
+    orphan.component.dispose();
+    const cacheDir = path.join(process.env.PI_CODING_AGENT_DIR, 'cache', 'session-picker');
+    const cache = path.join(cacheDir, readdirSync(cacheDir).find(file => readFileSync(path.join(cacheDir, file), 'utf8').includes('own root')));
+    assert.equal(statSync(cache).mode & 0o777, 0o600);
+    writeFileSync(cache, '{ invalid cache');
+    assert.deepEqual(await readSessions(indexedSessionLoader(ctx, new SessionIndex())), withoutParent);
+    assert.deepEqual(new Set(opened), new Set([nested, newcomer, broken]));
+  } finally {
+    opened.length = 0;
+  }
+});
+
+await test('all projects links children from other folders and reuses the current-folder index', async () => {
+  const mainCwd = path.join(temp, 'indexed-main-project');
+  const childCwd = path.join(temp, 'indexed-child-project');
+  const main = sdk.SessionManager.create(mainCwd);
+  const nested = sdk.SessionManager.create(childCwd);
+  const mainFile = path.join(main.getSessionDir(), 'main.jsonl');
+  const childFile = path.join(nested.getSessionDir(), 'child.jsonl');
+  writeFileSync(mainFile, makeLog('main-project', mainCwd, 'Main project'));
+  writeFileSync(childFile, makeLog('child-project', childCwd, 'Nested project', mainFile));
+  const load = indexedSessionLoader({ sessionManager: main }, new SessionIndex());
+  assert.deepEqual((await readSessions(load)).map(info => info.path), [mainFile]);
+  const opened = openedLogs;
+  opened.length = 0;
+  try {
+    const controller = new AbortController(); controller.abort();
+    await assert.rejects(load('all', () => assert.fail('aborted refresh published progress'), controller.signal), { name: 'AbortError' });
+    assert.deepEqual(opened, []);
+    const all = await readSessions(load, 'all');
+    assert(opened.includes(childFile), `Child log was not read: ${JSON.stringify({ opened, listed: all.map(info => info.path), childFile })}`);
+    assert(!opened.includes(mainFile));
+    const { component } = await picker(all);
+    assert(!component.getRows().some(row => row.node.session.path === childFile));
+    assert(component.getRows().some(row => row.node.children.some(child => child.session.path === childFile)));
+    component.dispose();
+  } finally {
+    opened.length = 0;
+  }
 });
 await test('134 real JSONL sessions handle optional SDK progress and finish with every session', { timeout: 10000 }, async () => {
   const largeDir = path.join(temp, 'large-real-sessions'); mkdirSync(largeDir);
@@ -384,41 +505,62 @@ await test('non-terminal modes do not install editors or open a custom screen', 
   assert.equal(notifications.length, 2);
 });
 if (process.argv[4]) {
-  await test('actual user directory: readonly loading, navigation, scope switching and complete root counts', { timeout: 30000 }, async () => {
+  await test('actual user directory: indexed loading, warm reopening and identical tree results', { timeout: 30000 }, async () => {
     const actualDir = process.argv[4];
     const actualCwd = process.argv[5] ?? '/home/baizhu945';
     const key = file => { try { return realpathSync(file); } catch { return path.resolve(file); } };
-    let finish, loaded, countsOnly = 0;
-    const load = async (scope, progress, signal) => {
-      const report = (n, total, partial) => { if (!partial) countsOnly++; progress(n, total, partial); };
-      loaded = scope === 'current'
-        ? await sdk.SessionManager.list(actualCwd, actualDir, report, signal)
-        : await sdk.SessionManager.listAll(actualDir, report, signal);
+    const stamp = () => readdirSync(actualDir).filter(name => name.endsWith('.jsonl')).sort().map(name => {
+      const { size, mtimeNs } = statSync(path.join(actualDir, name), { bigint: true });
+      return [name, size, mtimeNs];
+    });
+    const before = stamp();
+    const sdkStart = performance.now();
+    const expected = await sdk.SessionManager.listAll(actualDir);
+    const baselineMs = performance.now() - sdkStart;
+    const index = new SessionIndex();
+    const timed = async (useIndex) => {
+      const start = performance.now();
+      openedLogs.length = 0;
+      const sessions = await useIndex.list([actualDir], () => true, () => {}, new AbortController().signal);
+      const elapsedMs = performance.now() - start;
+      const logReads = openedLogs.length;
+      assert.deepEqual(byPath(sessions), byPath(expected));
+      return { sessions, elapsedMs, logReads };
+    };
+    const cold = await timed(index);
+    const warm = await timed(index);
+    const restarted = await timed(new SessionIndex());
+    assert(expected.length > 10); assert(cold.logReads >= expected.length);
+    assert.equal(warm.logReads, 0); assert.equal(restarted.logReads, 0);
+    const paths = new Set(expected.map(session => key(session.path)));
+    const rootCount = expected.filter(session => !session.parentSessionPath || !paths.has(key(session.parentSessionPath))).length;
+    const load = indexedSessionLoader({ sessionManager: {
+      getCwd: () => actualCwd, getSessionDir: () => actualDir, usesDefaultSessionDir: () => false,
+    } }, index);
+    const allState = state(); allState.scope = 'all';
+    let finish;
+    const complete = new Promise(resolve => { finish = resolve; });
+    const { component } = await picker([], { state: allState, loader: async (...args) => {
+      const sessions = await load(...args);
       finish();
-      return loaded;
-    };
-    let complete = new Promise(resolve => { finish = resolve; });
-    const { component } = await picker([], { loader: load });
+      return sessions;
+    } });
     await complete; await flush();
-    const rootCount = () => {
-      const paths = new Set(loaded.map(session => key(session.path)));
-      return loaded.filter(session => !session.parentSessionPath || !paths.has(key(session.parentSessionPath))).length;
-    };
-    assert(loaded.length > 10); assert(countsOnly > 0);
-    assert.equal(component.getRows().length, rootCount());
+    assert.equal(component.getRows().length, rootCount);
     assert(!/Loading|Load failed/.test(component.render(120).join('\n')));
     for (let i = 0; i < 10; i++) for (const data of [DOWN, UP, '\x1b[6~', '\x1b[5~', RIGHT, LEFT]) component.handleInput(data);
-    assert.equal(component.getRows().length, rootCount());
-    complete = new Promise(resolve => { finish = resolve; });
-    component.handleInput('\t'); await complete; await flush();
-    assert.equal(component.getRows().length, rootCount());
-    assert(!/Loading|Load failed/.test(component.render(120).join('\n')));
+    assert.equal(component.getRows().length, rootCount);
     component.handleInput('re:this-query-is-deliberately-impossible-8ae72fa0');
     assert.equal(component.getRows().length, 0);
     component.handleInput('\x15');
-    assert.equal(component.getRows().length, rootCount());
-    console.log(JSON.stringify({ actualDirectorySessions: loaded.length, collapsedRoots: rootCount(), countsOnlyUpdates: countsOnly, readonly: true }));
+    assert.equal(component.getRows().length, rootCount);
+    assert.deepEqual(stamp(), before);
+    console.log(JSON.stringify({ actualDirectorySessions: expected.length, collapsedRoots: rootCount, baselineMs: Math.round(baselineMs),
+      coldMs: Math.round(cold.elapsedMs), warmMs: Math.round(warm.elapsedMs), restartedMs: Math.round(restarted.elapsedMs),
+      logReads: [cold.logReads, warm.logReads, restarted.logReads], readonly: true }));
     component.dispose();
   });
 }
+fs.createReadStream = createReadStream;
+syncBuiltinESMExports();
 console.log('Folded-picker regression test run completed; no model calls.');

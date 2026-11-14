@@ -4,35 +4,6 @@
 
 该模块还导入 `../cc-connect.nix`，因此同一代 Home Manager 配置会安装并启用 `cc-connect` 用户服务。
 
-## REA 模式（显式会话开关）
-
-`rea.nix` 通过固定 GitHub release revision 声明式集成最新发布版 REA 6.8.0
-（`morluto/rea` commit `160d821ac9a0310afcb8d1fc427862dd6508add5`）。REA 包使用固定
-Node 24.22.1 及 pinned source/npm hashes；REA 和引擎路径是扩展的私有依赖，
-不加入普通 Pi 的 PATH；不运行 `rea setup`，不改全局 AGENTS、skills、mcp.json 或模型设置。
-
-- `/rea on`：仅父交互式 TUI 可用，还需用户确认。确认后才启动原生 MCP，
-  暴露 229 个 `mcp__rea__*` 工具并注入本次会话的 Evidence/Unknown 指导。
-- `/rea off`：撤销授权与工具可达性；保留旧对话历史，不声称撤销已经发生的目标修改。
-- `/rea status`：只显示 UI 状态，不向模型追加消息。
-- 每个新建、恢复、fork、clone、reload 的会话都默认 off；没有持久化 on、
-  启用环境变量、模型可调用的开启工具或自动识别逆向任务。
-- SDK 子代理和 Fusion child 不继承授权；从开启的父会话复制 prompt 时只移除
-  REA 专属指导，保留正常指令和历史事实。未开启父会话的原行为保持不变。
-- request timeout 为 600 秒以容纳 Ghidra 导入；MCP 工具就绪等待最多 30 秒。
-
-引擎使用私有 Ghidra/JDK 21/Chromium 路径。Pi 的 native MCP source patch
-仅修复注销、启动中取消、迟到发布和同名连接替换；编译后有真实 stdio
-进程回归 gate。新会话 off 的完整 prompt/tool schema/首个模型请求与未加载
-控制器时相等也有组合 gate。
-
-测试入口：`tests/rea-mode.test.mjs`、`rea-installed-neutrality.mjs`、
-`rea-child-prompts.test.mjs`、`rea-installed-active.mjs`、`rea-live.mjs`。
-它们使用无网络假模型；REA/Ghidra/浏览器/PTy 验收使用真实本地工具。
-
-这不是 OS 沙箱：原有 bash 仍有当前用户权限。未配置的 Hopper/IDA/JADX/
-Binwalk/Unblob/Wakaru 等可选引擎不被自动安装。
-
 > 下方部分较早版本说明仍保留；当前默认模型、扩展和技能落点以实际 Nix
 > 声明与部署配置为准，不以旧 README 表格作为环境基线。
 
@@ -84,7 +55,8 @@ Pi 0.84.4 已原生提供全屏模式的鼠标选择、滚轮、双击单词选�
 - 父会话显示 `▸` / `▾`；选中后 `→` 展开全部后代，`←` 收起。子会话上按 `←` 也可回到父会话并收起。
 - 搜索会显示匹配的子会话，即使它原本折叠；有搜索文本时左右键仍用于编辑搜索。Recent/Fuzzy 排序保留平面列表。
 - 保留范围切换、分页、命名过滤、路径显示、恢复、重命名和删除；删除当前会话被禁止，永久删除需另行确认，不会递归删除子会话。
-- 每次打开默认重新折叠；同一次选择器内切换范围、异步加载和搜索不会清空折叠状态。Pi 的进度回调可能只有计数、没有会话数组；只有实际数组快照才更新列表，完整加载或失败后忽略迟到的回调。折叠本身不会修改历史文件。
+- 每次打开默认重新折叠。同一次选择器内切换范围、异步加载和搜索会保留折叠状态。
+- 首次打开为当前范围建立索引，随后只读取新增或变更的 JSONL。索引包含搜索文本，保存在 Pi agent 目录的 `cache/session-picker` 中，可跨进程复用。折叠和索引都不会修改历史文件。
 - `/resume-native` 可打开原生选择器。插件不改变 CLI 启动阶段的 `pi --resume` / `pi -r` 选择器。
 
 文件由已有 Home Manager `home.file` 递归部署。运行 `home-manager switch` 后在 Pi 执行 `/reload` 即可，无需重建 Pi 本体。Pi 的个人扩展优先于包扩展加载，后加载的 `pi-open-tui` 可能替换编辑器；路由在实际提交时处理当前焦点，因此不依赖加载顺序或保存的启动编辑器。也可直接使用 `/session-picker`。
