@@ -12,7 +12,7 @@ var __export = (target, all) => {
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { homedir, hostname, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,7 +39,7 @@ function getWebSearchConfigPath() {
 }
 function isLoopbackHostname(hostnameValue) {
   const normalized = hostnameValue.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
-  return normalized === "localhost" || normalized === "::1" || isIP(normalized) === 4 && normalized.split(".", 1)[0] === "127";
+  return normalized === "localhost" || normalized === "::1" || /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/.test(normalized) || isIP(normalized) === 4 && normalized.split(".", 1)[0] === "127";
 }
 function resolveApiBaseUrl(options) {
   const fromEnvironment = options.environmentValue !== void 0;
@@ -77,6 +77,8 @@ async function fetchWithCredentialRedirects(url, init, credentialHeaders) {
     if (!API_REDIRECT_STATUSES.has(response.status)) return response;
     const location = response.headers.get("location");
     if (!location) return response;
+    await response.body?.cancel().catch(() => {
+    });
     if (redirects === MAX_API_REDIRECTS) {
       throw new Error(`Too many API redirects from ${url}`);
     }
@@ -171,12 +173,12 @@ function normalizeProxyUrl(value, source) {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error(`${source} must be a valid proxy URL: ${JSON.stringify(trimmed)}`);
+    throw new Error(`${source} must be a valid proxy URL`);
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:" && parsed.protocol !== "socks4:" && parsed.protocol !== "socks4a:" && parsed.protocol !== "socks5:" && parsed.protocol !== "socks5h:") {
-    throw new Error(`${source} must use the http://, https://, or socks scheme: ${trimmed}`);
+    throw new Error(`${source} must use the http://, https://, or socks scheme`);
   }
-  if (!parsed.hostname) throw new Error(`${source} must include a proxy host: ${trimmed}`);
+  if (!parsed.hostname) throw new Error(`${source} must include a proxy host`);
   parsed.hash = "";
   parsed.search = "";
   return parsed.toString();
@@ -220,33 +222,43 @@ function getActiveProxy() {
 function hasScopedProxyDecision() {
   return proxyStorage.getStore() !== void 0;
 }
-function noProxyEntryMatches(hostname2, entry) {
+function noProxyEntryMatches(hostname2, port, entry) {
   if (!entry) return false;
   if (entry === "*") return true;
   let host = entry;
+  let entryPort;
   if (host.startsWith("[")) {
     const close = host.indexOf("]");
-    if (close > 0) host = host.slice(0, close + 1);
+    if (close > 0) {
+      const suffix = host.slice(close + 1);
+      if (/^:\d+$/.test(suffix)) entryPort = suffix.slice(1);
+      host = host.slice(0, close + 1);
+    }
   } else {
     const colon = host.lastIndexOf(":");
-    if (colon > -1 && /^\d+$/.test(host.slice(colon + 1))) host = host.slice(0, colon);
+    if (colon > -1 && /^\d+$/.test(host.slice(colon + 1))) {
+      entryPort = host.slice(colon + 1);
+      host = host.slice(0, colon);
+    }
   }
+  if (entryPort !== void 0 && entryPort !== port) return false;
   host = host.toLowerCase().replace(/^\[|\]$/g, "");
   if (!host) return false;
   return hostname2 === host || hostname2.endsWith(host.startsWith(".") ? host : `.${host}`);
 }
 function isProxyBypassedUrl(url) {
   const hostname2 = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (hostname2 === "localhost" || hostname2.endsWith(".localhost") || hostname2 === "127.0.0.1" || hostname2 === "::1") return true;
+  if (isLoopbackHostname(hostname2) || hostname2.endsWith(".localhost")) return true;
   const noProxy = process.env.NO_PROXY || process.env.no_proxy;
-  if (noProxy && noProxy.split(",").some((entry) => noProxyEntryMatches(hostname2, entry.trim()))) return true;
+  const port = url.port || (url.protocol === "https:" ? "443" : "80");
+  if (noProxy && noProxy.split(",").some((entry) => noProxyEntryMatches(hostname2, port, entry.trim()))) return true;
   return false;
 }
 function installGlobalProxyFetch() {
   const current = globalThis.fetch;
-  if (typeof current !== "function" || current.__piWebAccessProxyFetch === true) return;
+  if (typeof current !== "function" || current.__piWebAccessProxyFetch === true && current.__piWebAccessProxyStorage === proxyStorage) return;
   const nativeFetch = current;
-  const wrapped = ((input, init) => {
+  const wrapped = (async (input, init) => {
     const proxy = init?.__proxy ?? getActiveProxy();
     if (!proxy) return nativeFetch(input, init);
     let url = null;
@@ -258,9 +270,15 @@ function installGlobalProxyFetch() {
     if (!url || url.protocol !== "http:" && url.protocol !== "https:" || isProxyBypassedUrl(url)) {
       return nativeFetch(input, init);
     }
+    if (input instanceof Request) {
+      const request = new Request(input, init);
+      const body = request.body ? await request.arrayBuffer() : void 0;
+      return fetchViaCurl(new URL(request.url), { ...init, method: request.method, headers: request.headers, signal: request.signal, redirect: request.redirect, body }, proxy);
+    }
     return fetchViaCurl(url, init ?? {}, proxy);
   });
   wrapped.__piWebAccessProxyFetch = true;
+  wrapped.__piWebAccessProxyStorage = proxyStorage;
   globalThis.fetch = wrapped;
 }
 function parseHeaderDump(dump) {
@@ -298,6 +316,8 @@ async function fetchViaCurl(url, init, proxyUrl) {
       return response;
     }
     if (currentInit.redirect === "manual") return response;
+    await response.body?.cancel().catch(() => {
+    });
     if (currentInit.redirect === "error") throw new TypeError(`Proxy fetch redirect blocked from ${current.toString()}`);
     if (redirects === 20) throw new Error(`Too many proxy redirects from ${url.toString()}`);
     const next = new URL(location, current);
@@ -327,12 +347,15 @@ async function fetchViaCurlOnce(url, init, proxyUrl) {
   const headerFile = join(dir, "headers");
   const bodyFile = join(dir, "body");
   const requestBodyFile = join(dir, "request-body");
+  const curlConfigFile = join(dir, "curl-config");
   const args = [
     "--silent",
     "--show-error",
     "--compressed",
     "--connect-timeout",
     "20",
+    "--max-filesize",
+    String(MAX_PROXY_RESPONSE_BYTES),
     "-x",
     proxyUrl,
     "-D",
@@ -343,32 +366,43 @@ async function fetchViaCurlOnce(url, init, proxyUrl) {
     "%{json}"
   ];
   if (method !== "GET" && method !== "HEAD") args.push("-X", method);
+  if (method === "HEAD") args.push("--head");
   for (const [name, value] of headers.entries()) {
     if (value === "") continue;
     args.push("-H", `${name}: ${value}`);
   }
-  const body = init.body;
-  if (body !== void 0 && body !== null) {
-    let buffer;
-    if (typeof body === "string") buffer = Buffer.from(body, "utf-8");
-    else if (body instanceof URLSearchParams) buffer = Buffer.from(body.toString(), "utf-8");
-    else if (body instanceof ArrayBuffer) buffer = Buffer.from(body);
-    else if (ArrayBuffer.isView(body)) buffer = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
-    else throw new Error(`Unsupported request body type for proxy fetch: ${typeof body}`);
-    await writeFile(requestBodyFile, buffer);
-    args.push("--data-binary", `@${requestBodyFile}`);
-    if (method === "GET") args.unshift("-X", "GET");
-  }
-  args.push(url.toString());
   const signal = init.signal ?? null;
   let stdout;
   try {
+    const body = init.body;
+    if (body !== void 0 && body !== null) {
+      let buffer;
+      if (typeof body === "string") buffer = Buffer.from(body, "utf-8");
+      else if (body instanceof URLSearchParams) buffer = Buffer.from(body.toString(), "utf-8");
+      else if (body instanceof ArrayBuffer) buffer = Buffer.from(body);
+      else if (ArrayBuffer.isView(body)) buffer = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+      else throw new Error(`Unsupported request body type for proxy fetch: ${typeof body}`);
+      await writeFile(requestBodyFile, buffer, { mode: 384 });
+      args.push("--data-binary", `@${requestBodyFile}`);
+      if (method === "GET") args.unshift("-X", "GET");
+    }
+    const quoted = (value) => `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r")}"`;
+    const flags = /* @__PURE__ */ new Set(["--silent", "--show-error", "--compressed", "--head"]);
+    const configLines = [];
+    const shortOptions = { "-x": "proxy", "-D": "dump-header", "-H": "header", "-X": "request" };
+    for (let i = 0; i < args.length; i++) {
+      const option = args[i];
+      const name = shortOptions[option] ?? option.replace(/^-+/, "");
+      configLines.push(flags.has(option) ? name : `${name} = ${quoted(args[++i])}`);
+    }
+    configLines.push(`url = ${quoted(url.toString())}`);
+    await writeFile(curlConfigFile, configLines.join("\n"), { mode: 384 });
     stdout = await new Promise((resolve2, reject) => {
       if (signal?.aborted) {
         reject(new DOMException("The operation was aborted.", "AbortError"));
         return;
       }
-      const child = spawn("curl", args, { windowsHide: true });
+      const child = spawn("curl", ["--config", curlConfigFile], { windowsHide: true });
       let out = "";
       let stderr = "";
       const onAbort = () => {
@@ -386,6 +420,13 @@ async function fetchViaCurlOnce(url, init, proxyUrl) {
       child.stderr?.on("data", (chunk) => {
         if (stderr.length < 4096) stderr += chunk.toString("utf-8");
       });
+      for (const stream of [child.stdout, child.stderr]) stream?.on("error", (err) => {
+        try {
+          child.kill();
+        } catch {
+        }
+        reject(err);
+      });
       child.once("error", (err) => {
         signal?.removeEventListener("abort", onAbort);
         reject(new CurlTransportError(err.code === "ENOENT" ? "curl executable not found on PATH; proxy transport requires curl" : `curl failed to start: ${err.message}`));
@@ -393,7 +434,7 @@ async function fetchViaCurlOnce(url, init, proxyUrl) {
       child.once("close", (code) => {
         signal?.removeEventListener("abort", onAbort);
         if (signal?.aborted) return reject(new DOMException("The operation was aborted.", "AbortError"));
-        if (code !== 0 && !out.trim()) {
+        if (code !== 0) {
           return reject(new CurlTransportError(`curl exited with code ${code ?? "unknown"} via ${redactProxyUrl(proxyUrl)}${stderr.trim() ? `: ${stderr.trim()}` : ""}`));
         }
         resolve2(out);
@@ -408,8 +449,10 @@ async function fetchViaCurlOnce(url, init, proxyUrl) {
   let bodyBuffer = Buffer.alloc(0);
   let dump = "";
   try {
+    if ((await stat(bodyFile)).size > MAX_PROXY_RESPONSE_BYTES) throw new Error("Proxy response exceeds the 32 MiB limit");
     [dump, bodyBuffer] = await Promise.all([readFile(headerFile, "utf-8"), readFile(bodyFile)]);
-  } catch {
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {
     });
@@ -429,7 +472,7 @@ async function fetchViaCurlOnce(url, init, proxyUrl) {
     }
   } catch {
   }
-  const nullBody = status === 204 || status === 205 || status === 304;
+  const nullBody = method === "HEAD" || status === 204 || status === 205 || status === 304;
   const response = new Response(nullBody ? null : new Uint8Array(bodyBuffer), {
     status,
     statusText: statusText || void 0,
@@ -439,16 +482,42 @@ async function fetchViaCurlOnce(url, init, proxyUrl) {
   Object.defineProperty(response, "redirected", { value: redirected, configurable: true });
   return response;
 }
-var cachedWebSearchConfigDir, API_REDIRECT_STATUSES, API_REQUEST_BODY_HEADERS, MAX_API_REDIRECTS, LOCAL_CURATOR_NETWORK_DEFAULTS, proxyStorage, CurlTransportError;
+var cachedWebSearchConfigDir, API_REDIRECT_STATUSES, API_REQUEST_BODY_HEADERS, MAX_API_REDIRECTS, MAX_PROXY_RESPONSE_BYTES, LOCAL_CURATOR_NETWORK_DEFAULTS, PROXY_STORAGE_KEY, proxyHolder, proxyStorage, CurlTransportError;
 var init_utils = __esm({
   "utils.ts"() {
     API_REDIRECT_STATUSES = /* @__PURE__ */ new Set([301, 302, 303, 307, 308]);
     API_REQUEST_BODY_HEADERS = ["Content-Encoding", "Content-Language", "Content-Location", "Content-Type"];
     MAX_API_REDIRECTS = 5;
+    MAX_PROXY_RESPONSE_BYTES = 32 * 1024 * 1024;
     LOCAL_CURATOR_NETWORK_DEFAULTS = { enabled: false, host: "localhost", bind: "127.0.0.1" };
-    proxyStorage = new AsyncLocalStorage();
+    PROXY_STORAGE_KEY = /* @__PURE__ */ Symbol.for("pi-web-access.proxy-storage.v1");
+    proxyHolder = globalThis;
+    proxyStorage = proxyHolder[PROXY_STORAGE_KEY] ??= new AsyncLocalStorage();
     CurlTransportError = class extends Error {
     };
+  }
+});
+
+// abortable.ts
+async function awaitWithAbort(operation, signal) {
+  if (!signal) return operation;
+  let onAbort = () => {
+  };
+  const aborted = new Promise((_resolve, reject) => {
+    onAbort = () => reject(new Error("Aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (signal.aborted) onAbort();
+  });
+  try {
+    const result = await Promise.race([operation, aborted]);
+    if (signal.aborted) throw new Error("Aborted");
+    return result;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+var init_abortable = __esm({
+  "abortable.ts"() {
   }
 });
 
@@ -818,10 +887,10 @@ async function readLinuxBootIdAsync() {
     return null;
   }
 }
-function parseLinuxProcessInfo(stat) {
-  const closingParen = stat.lastIndexOf(") ");
+function parseLinuxProcessInfo(stat2) {
+  const closingParen = stat2.lastIndexOf(") ");
   if (closingParen < 0) return null;
-  const fields = stat.slice(closingParen + 2).trim().split(/\s+/);
+  const fields = stat2.slice(closingParen + 2).trim().split(/\s+/);
   const state = fields[0];
   const startTime = fields[19];
   if (!state || !startTime || !/^\d+$/.test(startTime)) return null;
@@ -1204,13 +1273,13 @@ function buildTree(rootPath) {
         entries.push(`${rel}  [outside repo skipped]`);
         continue;
       }
-      let stat;
+      let stat2;
       try {
-        stat = statSync(safePath);
+        stat2 = statSync(safePath);
       } catch {
         continue;
       }
-      if (stat.isDirectory()) {
+      if (stat2.isDirectory()) {
         if (NOISE_DIRS.has(item)) {
           entries.push(`${rel}/  [skipped]`);
           continue;
@@ -1247,11 +1316,11 @@ function buildDirListing(rootPath, subPath) {
       continue;
     }
     try {
-      const stat = statSync(safePath);
-      if (stat.isDirectory()) {
+      const stat2 = statSync(safePath);
+      if (stat2.isDirectory()) {
         lines.push(`  ${item}/`);
       } else {
-        lines.push(`  ${item}  (${formatFileSize(stat.size)})`);
+        lines.push(`  ${item}  (${formatFileSize(stat2.size)})`);
       }
     } catch {
       lines.push(`  ${item}  (unreadable)`);
@@ -1319,9 +1388,9 @@ function generateContent(localPath, info) {
       lines.push("Use `read` and `bash` tools at the path above to explore further.");
       return lines.join("\n");
     }
-    let stat;
+    let stat2;
     try {
-      stat = statSync(fullFilePath);
+      stat2 = statSync(fullFilePath);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       lines.push(`Could not inspect \`${filePath}\`: ${message}`);
@@ -1329,7 +1398,7 @@ function generateContent(localPath, info) {
       lines.push("Use `read` and `bash` tools at the path above to explore further.");
       return lines.join("\n");
     }
-    if (stat.isDirectory()) {
+    if (stat2.isDirectory()) {
       lines.push(`## ${filePath || "/"}`);
       lines.push(buildDirListing(localPath, filePath));
       lines.push("");
@@ -1339,7 +1408,7 @@ function generateContent(localPath, info) {
     if (isBinaryFile(fullFilePath)) {
       const ext = extname(filePath).replace(".", "");
       lines.push(`## ${filePath}`);
-      lines.push(`Binary file (${ext}, ${formatFileSize(stat.size)}). Use \`read\` or \`bash\` tools at the path above to inspect.`);
+      lines.push(`Binary file (${ext}, ${formatFileSize(stat2.size)}). Use \`read\` or \`bash\` tools at the path above to inspect.`);
       return lines.join("\n");
     }
     const content = readTextFile(fullFilePath);
@@ -2529,32 +2598,32 @@ var init_search_result_count_normalization = __esm({
 
 // ssrf-protection.ts
 import { lookup as dnsLookup } from "node:dns/promises";
-import { existsSync as existsSync9, readFileSync as readFileSync9, statSync as statSync2 } from "node:fs";
+import { readFileSync as readFileSync9, statSync as statSync2 } from "node:fs";
 import net from "node:net";
 function loadConfigRoot() {
-  if (!existsSync9(WEB_SEARCH_CONFIG_PATH)) return null;
   let signature;
   try {
-    const stat = statSync2(WEB_SEARCH_CONFIG_PATH);
-    signature = `${stat.mtimeMs}:${stat.size}`;
-  } catch {
-    return null;
+    const stat2 = statSync2(WEB_SEARCH_CONFIG_PATH);
+    signature = `${stat2.dev}:${stat2.ino}:${stat2.ctimeMs}:${stat2.mtimeMs}:${stat2.size}`;
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw new Error(`Cannot read web access policy configuration: ${WEB_SEARCH_CONFIG_PATH}`);
   }
   if (cachedConfigRoot?.signature === signature) return cachedConfigRoot.value;
   let raw;
   try {
     raw = readFileSync9(WEB_SEARCH_CONFIG_PATH, "utf-8");
   } catch {
-    return null;
+    throw new Error(`Cannot read web access policy configuration: ${WEB_SEARCH_CONFIG_PATH}`);
   }
   let parsed;
   try {
     parsed = JSON.parse(raw);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    throw new Error(`Failed to parse ${WEB_SEARCH_CONFIG_PATH}: ${message}`);
+  } catch {
+    throw new Error(`Failed to parse ${WEB_SEARCH_CONFIG_PATH}: invalid JSON`);
   }
-  const value = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`Invalid policy configuration: ${WEB_SEARCH_CONFIG_PATH}`);
+  const value = parsed;
   cachedConfigRoot = { signature, value };
   return value;
 }
@@ -2633,6 +2702,7 @@ async function validateRemoteUrl(rawUrl, options = {}) {
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     throw new Error("Only HTTP and HTTPS URLs can be fetched remotely");
   }
+  if (url.username || url.password) throw new Error("Remote URLs must not include credentials");
   const hostname2 = normalizeHostname(url.hostname);
   if (!hostname2) throw new Error("URL must include a hostname");
   if (hostname2 === "localhost") {
@@ -2669,21 +2739,35 @@ async function validateRemoteUrl(rawUrl, options = {}) {
 async function fetchRemoteUrl(url, init = {}, options = {}) {
   const fetchImpl = options.fetch ?? fetch;
   const maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS;
-  let current = await validateRemoteUrl(url, options);
+  if (!Number.isSafeInteger(maxRedirects) || maxRedirects < 0 || maxRedirects > 20) throw new Error("maxRedirects must be an integer from 0 to 20");
+  const signal = init.signal ?? void 0;
+  signal?.throwIfAborted();
+  let current = await awaitWithAbort(validateRemoteUrl(url, options), signal);
   const configuredOrigin = current.origin;
   let requestInit = init;
   for (let redirects = 0; redirects <= maxRedirects; redirects++) {
+    signal?.throwIfAborted();
     const response = await fetchImpl(current, { ...requestInit, redirect: "manual" });
     if (!REDIRECT_STATUSES.has(response.status)) return response;
     const location = response.headers.get("location");
     if (!location) return response;
+    await response.body?.cancel().catch(() => {
+    });
     if (redirects === maxRedirects) throw new Error(`Too many redirects fetching ${current.toString()}`);
     const from = current;
     const next = new URL(location, current);
-    current = await validateRemoteUrl(next, next.origin === configuredOrigin ? options : { ...options, allowLoopback: false });
-    if (response.status === 303 || (response.status === 301 || response.status === 302) && requestInit.method?.toUpperCase() === "POST") {
+    current = await awaitWithAbort(validateRemoteUrl(next, next.origin === configuredOrigin ? options : { ...options, allowLoopback: false }), signal);
+    const method = requestInit.method?.toUpperCase() ?? "GET";
+    if (response.status === 303 && method !== "GET" && method !== "HEAD" || (response.status === 301 || response.status === 302) && method === "POST") {
       const { body: _body, ...nextInit } = requestInit;
-      requestInit = { ...nextInit, method: "GET" };
+      const headers = new Headers(nextInit.headers);
+      for (const name of ["content-type", "content-length", "content-encoding", "content-language", "content-location"]) headers.delete(name);
+      requestInit = { ...nextInit, method: "GET", headers };
+    }
+    if (from.origin !== current.origin) {
+      const headers = new Headers(requestInit.headers);
+      for (const name of ["authorization", "cookie", "proxy-authorization"]) headers.delete(name);
+      requestInit = { ...requestInit, headers };
     }
     if (options.onRedirect) requestInit = options.onRedirect({ from, to: current, init: requestInit, response });
   }
@@ -2727,7 +2811,7 @@ function hostnameMatchesNoProxy(hostname2, port, entry) {
     const closingBracket = hostEntry.indexOf("]");
     if (closingBracket >= 0) {
       const suffix2 = hostEntry.slice(closingBracket + 1);
-      if (/^:\\d+$/.test(suffix2)) entryPort = suffix2.slice(1);
+      if (/^:\d+$/.test(suffix2)) entryPort = suffix2.slice(1);
       hostEntry = hostEntry.slice(0, closingBracket + 1);
     }
   } else {
@@ -2907,6 +2991,7 @@ var DEFAULT_MAX_REDIRECTS, REDIRECT_STATUSES, LOOPBACK_ALLOW_RANGES, REMOTE_DNS_
 var init_ssrf_protection = __esm({
   "ssrf-protection.ts"() {
     init_utils();
+    init_abortable();
     DEFAULT_MAX_REDIRECTS = 5;
     REDIRECT_STATUSES = /* @__PURE__ */ new Set([301, 302, 303, 307, 308]);
     LOOPBACK_ALLOW_RANGES = ["127.0.0.0/8", "::1", "::ffff:127.0.0.0/104"];
@@ -2918,10 +3003,10 @@ var init_ssrf_protection = __esm({
 });
 
 // firecrawl.ts
-import { existsSync as existsSync10, readFileSync as readFileSync10 } from "node:fs";
+import { existsSync as existsSync9, readFileSync as readFileSync10 } from "node:fs";
 function loadConfig6() {
   if (cachedConfig7) return cachedConfig7;
-  if (!existsSync10(CONFIG_PATH7)) {
+  if (!existsSync9(CONFIG_PATH7)) {
     cachedConfig7 = {};
     return cachedConfig7;
   }
@@ -13228,12 +13313,12 @@ var init_gemini_pdf_extract = __esm({
 });
 
 // pdf-extract.ts
-import { existsSync as existsSync17, readFileSync as readFileSync18 } from "node:fs";
+import { existsSync as existsSync16, readFileSync as readFileSync18 } from "node:fs";
 import { writeFile as writeFile2, mkdir } from "node:fs/promises";
 import { join as join5, basename as basename2 } from "node:path";
 import { tmpdir as tmpdir2 } from "node:os";
 function loadPDFConfig() {
-  if (!existsSync17(CONFIG_PATH14)) {
+  if (!existsSync16(CONFIG_PATH14)) {
     return {
       enabled: true,
       maxSizeMB: DEFAULT_PDF_MAX_SIZE_MB,
@@ -13450,11 +13535,11 @@ var init_pdf_extract = __esm({
 
 // github-issue-pr.ts
 import { execFile as execFile3 } from "node:child_process";
-import { existsSync as existsSync18, readFileSync as readFileSync19 } from "node:fs";
+import { existsSync as existsSync17, readFileSync as readFileSync19 } from "node:fs";
 function loadConfig11() {
   if (cachedConfig11) return cachedConfig11;
   const defaults2 = { enabled: true };
-  if (!existsSync18(CONFIG_PATH15)) {
+  if (!existsSync17(CONFIG_PATH15)) {
     cachedConfig11 = defaults2;
     return cachedConfig11;
   }
@@ -14128,9 +14213,9 @@ var init_github_issue_pr = __esm({
 });
 
 // feature-config.ts
-import { existsSync as existsSync19, readFileSync as readFileSync20 } from "node:fs";
+import { existsSync as existsSync18, readFileSync as readFileSync20 } from "node:fs";
 function loadFeatureConfig() {
-  if (!existsSync19(CONFIG_PATH16)) return {};
+  if (!existsSync18(CONFIG_PATH16)) return {};
   try {
     const raw = JSON.parse(readFileSync20(CONFIG_PATH16, "utf-8"));
     return raw && typeof raw === "object" ? raw : {};
@@ -14159,7 +14244,7 @@ var init_feature_config = __esm({
 
 // youtube-extract.ts
 import { execFileSync } from "node:child_process";
-import { existsSync as existsSync20, readFileSync as readFileSync21 } from "node:fs";
+import { existsSync as existsSync19, readFileSync as readFileSync21 } from "node:fs";
 function errorMessage6(err) {
   return err instanceof Error ? err.message : String(err);
 }
@@ -14180,7 +14265,7 @@ function normalizeEnabled2(value, fallback) {
 }
 function loadYouTubeConfig() {
   if (cachedConfig12) return cachedConfig12;
-  if (!existsSync20(CONFIG_PATH17)) {
+  if (!existsSync19(CONFIG_PATH17)) {
     cachedConfig12 = { ...defaults };
     return cachedConfig12;
   }
@@ -14438,10 +14523,10 @@ URL: `;
 });
 
 // crawl4ai.ts
-import { existsSync as existsSync21, readFileSync as readFileSync22 } from "node:fs";
+import { existsSync as existsSync20, readFileSync as readFileSync22 } from "node:fs";
 function loadConfig12() {
   if (cachedConfig13) return cachedConfig13;
-  if (!existsSync21(CONFIG_PATH18)) {
+  if (!existsSync20(CONFIG_PATH18)) {
     cachedConfig13 = {};
     return cachedConfig13;
   }
@@ -14603,7 +14688,7 @@ var init_crawl4ai = __esm({
 
 // video-extract.ts
 import { execFileSync as execFileSync2 } from "node:child_process";
-import { existsSync as existsSync22, readFileSync as readFileSync23, readdirSync as readdirSync3, statSync as statSync3 } from "node:fs";
+import { existsSync as existsSync21, readFileSync as readFileSync23, readdirSync as readdirSync3, statSync as statSync3 } from "node:fs";
 import { readFile as readFile2 } from "node:fs/promises";
 import { resolve, extname as extname2, basename as basename3, join as join6, dirname as dirname2 } from "node:path";
 function shouldRethrow3(err) {
@@ -14624,7 +14709,7 @@ function normalizeMaxSizeMB(value, fallback) {
 }
 function loadVideoConfig() {
   if (cachedVideoConfig) return cachedVideoConfig;
-  if (!existsSync22(CONFIG_PATH19)) {
+  if (!existsSync21(CONFIG_PATH19)) {
     cachedVideoConfig = { ...VIDEO_CONFIG_DEFAULTS };
     return cachedVideoConfig;
   }
@@ -14662,28 +14747,28 @@ function isVideoFile(input) {
   if (!mimeType) return null;
   const absolutePath = resolveFilePath(filePath);
   if (!absolutePath) return null;
-  let stat;
+  let stat2;
   try {
-    stat = statSync3(absolutePath);
+    stat2 = statSync3(absolutePath);
   } catch {
     return null;
   }
-  if (!stat.isFile()) return null;
+  if (!stat2.isFile()) return null;
   const maxBytes = config.maxSizeMB * 1024 * 1024;
   return {
     absolutePath,
     mimeType,
-    sizeBytes: stat.size,
+    sizeBytes: stat2.size,
     maxSizeBytes: maxBytes,
-    withinUploadLimit: stat.size <= maxBytes
+    withinUploadLimit: stat2.size <= maxBytes
   };
 }
 function resolveFilePath(filePath) {
   const absolutePath = resolve(filePath);
-  if (existsSync22(absolutePath)) return absolutePath;
+  if (existsSync21(absolutePath)) return absolutePath;
   const dir = dirname2(absolutePath);
   const base = basename3(absolutePath);
-  if (!existsSync22(dir)) return null;
+  if (!existsSync21(dir)) return null;
   try {
     const normalizedBase = normalizeSpaces(base);
     const match = readdirSync3(dir).find((f) => normalizeSpaces(f) === normalizedBase);
@@ -15050,9 +15135,9 @@ var init_declared_web_links = __esm({
 
 // data-uri-sanitize.ts
 import { Buffer as Buffer3 } from "node:buffer";
-import { createHash as createHash3 } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 function sha256Bytes(value) {
-  return createHash3("sha256").update(value).digest("hex");
+  return createHash2("sha256").update(value).digest("hex");
 }
 function asciiLowerCode(code) {
   return code >= 65 && code <= 90 ? code + 32 : code;
@@ -15352,10 +15437,10 @@ __export(extract_exports, {
   readPDFResponseBuffer: () => readPDFResponseBuffer,
   resolveFetchTimeoutMs: () => resolveFetchTimeoutMs
 });
-import { existsSync as existsSync23, readFileSync as readFileSync24 } from "node:fs";
+import { existsSync as existsSync22, readFileSync as readFileSync24 } from "node:fs";
 import pLimit from "p-limit";
 function loadFetchTimeoutMs() {
-  if (!existsSync23(WEB_SEARCH_CONFIG_PATH2)) return DEFAULT_TIMEOUT_MS2;
+  if (!existsSync22(WEB_SEARCH_CONFIG_PATH2)) return DEFAULT_TIMEOUT_MS2;
   let raw;
   try {
     raw = JSON.parse(readFileSync24(WEB_SEARCH_CONFIG_PATH2, "utf-8"));
@@ -15443,7 +15528,7 @@ function imageGateError() {
   }
 }
 function loadFetchRouting() {
-  if (!existsSync23(WEB_SEARCH_CONFIG_PATH2)) {
+  if (!existsSync22(WEB_SEARCH_CONFIG_PATH2)) {
     return { providers: DEFAULT_FETCH_PROVIDER_ORDER, allowRemoteHostedProviders: false };
   }
   let raw;
@@ -16463,23 +16548,27 @@ function normalize(value) {
 }
 function editDistanceWithin(left, right, maximum) {
   if (Math.abs(left.length - right.length) > maximum) return false;
-  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  if (left === right) return true;
+  const outside = maximum + 1;
+  let previous = /* @__PURE__ */ new Map();
+  for (let j = 0; j <= Math.min(right.length, maximum); j++) previous.set(j, j);
   for (let i = 1; i <= left.length; i++) {
-    const current = [i];
-    let rowMinimum = i;
-    for (let j = 1; j <= right.length; j++) {
+    const current = /* @__PURE__ */ new Map();
+    if (i <= maximum) current.set(0, i);
+    let rowMinimum = current.get(0) ?? outside;
+    for (let j = Math.max(1, i - maximum); j <= Math.min(right.length, i + maximum); j++) {
       const value = Math.min(
-        previous[j] + 1,
-        current[j - 1] + 1,
-        previous[j - 1] + (left[i - 1] === right[j - 1] ? 0 : 1)
+        (previous.get(j) ?? outside) + 1,
+        (current.get(j - 1) ?? outside) + 1,
+        (previous.get(j - 1) ?? outside) + (left[i - 1] === right[j - 1] ? 0 : 1)
       );
-      current[j] = value;
+      current.set(j, value);
       rowMinimum = Math.min(rowMinimum, value);
     }
     if (rowMinimum > maximum) return false;
     previous = current;
   }
-  return previous[right.length] <= maximum;
+  return (previous.get(right.length) ?? outside) <= maximum;
 }
 function literalMatches(text, query, caseInsensitive) {
   const haystack = caseInsensitive ? text.toLocaleLowerCase() : text;
@@ -16702,25 +16791,7 @@ function splitThinkingSuffix(value) {
 
 // page-query.ts
 init_utils();
-
-// abortable.ts
-async function awaitWithAbort(operation, signal) {
-  if (!signal) return operation;
-  let onAbort = () => {
-  };
-  const aborted = new Promise((_resolve, reject) => {
-    onAbort = () => reject(new Error("Aborted"));
-    signal.addEventListener("abort", onAbort, { once: true });
-    if (signal.aborted) onAbort();
-  });
-  try {
-    const result = await Promise.race([operation, aborted]);
-    if (signal.aborted) throw new Error("Aborted");
-    return result;
-  } finally {
-    signal.removeEventListener("abort", onAbort);
-  }
-}
+init_abortable();
 
 // opencode-session-headers.ts
 function openCodeSessionHeaders(model, sessionManager) {
@@ -16857,6 +16928,7 @@ Note: The source page was truncated to ${pageText.length} of ${input.pageText.le
 }
 
 // query-rewrite.ts
+init_abortable();
 async function resolveFirstAvailableModel(ctx, candidates) {
   for (const { provider, id: id2 } of candidates) {
     const model = findModelWithProviderRouting(ctx.modelRegistry, provider, id2);
@@ -16905,7 +16977,7 @@ init_activity();
 init_credential_source();
 init_gemini_api();
 init_gemini_adc();
-import { existsSync as existsSync16, readFileSync as readFileSync16 } from "node:fs";
+import { existsSync as existsSync15, readFileSync as readFileSync16 } from "node:fs";
 
 // exa.ts
 init_activity();
@@ -17934,13 +18006,13 @@ init_domain_filter_normalization();
 init_ssrf_protection();
 init_search_result_count_normalization();
 init_utils();
-import { existsSync as existsSync11, readFileSync as readFileSync11 } from "node:fs";
+import { existsSync as existsSync10, readFileSync as readFileSync11 } from "node:fs";
 var CONFIG_PATH8 = getWebSearchConfigPath();
 var SEARCH_TIMEOUT_MS3 = 3e4;
 var cachedConfig8 = null;
 function loadConfig7() {
   if (cachedConfig8) return cachedConfig8;
-  if (!existsSync11(CONFIG_PATH8)) {
+  if (!existsSync10(CONFIG_PATH8)) {
     cachedConfig8 = {};
     return cachedConfig8;
   }
@@ -18206,14 +18278,14 @@ init_search_answer_formatting();
 init_search_result_count_normalization();
 init_credential_source();
 init_utils();
-import { existsSync as existsSync12, readFileSync as readFileSync12 } from "node:fs";
+import { existsSync as existsSync11, readFileSync as readFileSync12 } from "node:fs";
 var ANYSEARCH_API_URL = "https://api.anysearch.com/v1/search";
 var CONFIG_PATH9 = getWebSearchConfigPath();
 var SEARCH_TIMEOUT_MS5 = 3e4;
 var cachedConfig9 = null;
 function loadConfig8() {
   if (cachedConfig9) return cachedConfig9;
-  if (!existsSync12(CONFIG_PATH9)) {
+  if (!existsSync11(CONFIG_PATH9)) {
     cachedConfig9 = {};
     return cachedConfig9;
   }
@@ -18344,7 +18416,7 @@ init_activity();
 init_domain_filter_normalization();
 init_credential_source();
 init_utils();
-import { existsSync as existsSync13, readFileSync as readFileSync13 } from "node:fs";
+import { existsSync as existsSync12, readFileSync as readFileSync13 } from "node:fs";
 var XAI_RESPONSES_URL = "https://api.x.ai/v1/responses";
 var CONFIG_PATH10 = getWebSearchConfigPath();
 var SEARCH_TIMEOUT_MS6 = 6e4;
@@ -18354,7 +18426,7 @@ var DEFAULT_XAI_SEARCH_TOOLS = ["web_search"];
 var cachedConfig10 = null;
 function loadConfig9() {
   if (cachedConfig10) return cachedConfig10;
-  if (!existsSync13(CONFIG_PATH10)) {
+  if (!existsSync12(CONFIG_PATH10)) {
     cachedConfig10 = {};
     return cachedConfig10;
   }
@@ -18643,14 +18715,14 @@ init_credential_source();
 init_domain_filter_normalization();
 init_search_result_count_normalization();
 init_utils();
-import { existsSync as existsSync14, readFileSync as readFileSync14 } from "node:fs";
+import { existsSync as existsSync13, readFileSync as readFileSync14 } from "node:fs";
 import { isIP as isIP2 } from "node:net";
 var MCP_URL = "https://agent-toolkit.app.baizhi.cloud/mcp";
 var SEARCH_TIMEOUT_MS7 = 6e4;
 var CONFIG_PATH11 = getWebSearchConfigPath();
 function credentialOptions() {
   let config = {};
-  if (existsSync14(CONFIG_PATH11)) {
+  if (existsSync13(CONFIG_PATH11)) {
     try {
       const parsed = JSON.parse(readFileSync14(CONFIG_PATH11, "utf8"));
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
@@ -18753,7 +18825,7 @@ init_domain_filter_normalization();
 init_search_answer_formatting();
 init_search_result_count_normalization();
 init_utils();
-import { existsSync as existsSync15, readFileSync as readFileSync15 } from "node:fs";
+import { existsSync as existsSync14, readFileSync as readFileSync15 } from "node:fs";
 var MCP_URLS = {
   global: "https://api.z.ai/api/mcp/web_search_prime/mcp",
   china: "https://open.bigmodel.cn/api/mcp/web_search_prime/mcp"
@@ -18762,7 +18834,7 @@ var RECENCY = { day: "oneDay", week: "oneWeek", month: "oneMonth", year: "oneYea
 var SEARCH_TIMEOUT_MS8 = 6e4;
 var CONFIG_PATH12 = getWebSearchConfigPath();
 function loadConfig10() {
-  if (!existsSync15(CONFIG_PATH12)) return {};
+  if (!existsSync14(CONFIG_PATH12)) return {};
   try {
     const parsed = JSON.parse(readFileSync15(CONFIG_PATH12, "utf8"));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
@@ -19082,7 +19154,7 @@ var VALID_ROUTING_KINDS = ["transient", "quota", "network", "invalid-response", 
 var cachedSearchConfig = null;
 function getSearchConfig() {
   if (cachedSearchConfig) return cachedSearchConfig;
-  if (!existsSync16(CONFIG_PATH13)) {
+  if (!existsSync15(CONFIG_PATH13)) {
     cachedSearchConfig = { searchProvider: "auto", searchProviderConfigured: false };
     return cachedSearchConfig;
   }
@@ -19574,6 +19646,7 @@ init_utils();
 init_utils();
 import { closeSync as closeSync2, constants, fchmodSync, fstatSync as fstatSync2, fsyncSync, lstatSync as lstatSync2, mkdirSync as mkdirSync2, openSync as openSync2, readFileSync as readFileSync17, readdirSync as readdirSync2, renameSync, unlinkSync as unlinkSync2, writeFileSync as writeFileSync2 } from "node:fs";
 import { randomBytes } from "node:crypto";
+import { AsyncLocalStorage as AsyncLocalStorage2 } from "node:async_hooks";
 import { join as join4 } from "node:path";
 var CACHE_TTL_MS = 60 * 60 * 1e3;
 var FETCH_CACHE_DIR = "web-search-cache";
@@ -19586,6 +19659,15 @@ var DEFAULT_CACHE_LIMITS = { maxEntries: 128, maxBytes: 128 * 1024 * 1024 };
 var O_DIRECTORY = process.platform === "win32" ? 0 : constants.O_DIRECTORY ?? 0;
 var O_NOFOLLOW = process.platform === "win32" ? 0 : constants.O_NOFOLLOW ?? 0;
 var storedResults = /* @__PURE__ */ new Map();
+var sessionGeneration = 0;
+var resultSession = new AsyncLocalStorage2();
+function withResultSession(operation) {
+  return resultSession.run(sessionGeneration, operation);
+}
+function assertResultSession() {
+  const generation = resultSession.getStore();
+  if (generation !== void 0 && generation !== sessionGeneration) throw new Error("Web result belongs to an inactive session or branch");
+}
 function generateId() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
@@ -19895,9 +19977,11 @@ function pruneExpiredFetchCache(now = Date.now(), requestedLimits) {
   }
 }
 function storeResult(id2, data) {
+  assertResultSession();
   storedResults.set(id2, data);
 }
 function storeFetchedContentResult(id2, data) {
+  assertResultSession();
   pruneExpiredFetchedResults(Date.now());
   let ref = null;
   let cacheError;
@@ -19906,14 +19990,15 @@ function storeFetchedContentResult(id2, data) {
   } catch (err) {
     cacheError = `Failed to write fetched content cache: ${err instanceof Error ? err.message : String(err)}`;
   }
-  storedResults.set(id2, ref ? { ...data, fetchCache: ref, urlMetadata: metadataForUrls(data.urls) } : { ...data, fetchCacheError: cacheError });
+  storedResults.set(id2, ref ? createFetchSessionData(data, ref) : { ...data, fetchCacheError: cacheError });
   return createFetchSessionData(data, ref, cacheError);
 }
 function getResult(id2) {
+  assertResultSession();
   const data = storedResults.get(id2);
   if (!data) return null;
   const loaded = readCachedFetchData(data);
-  if (loaded !== data) storedResults.set(id2, loaded);
+  if (loaded !== data && !data.fetchCache) storedResults.set(id2, loaded);
   return loaded;
 }
 function getAllResults() {
@@ -19937,6 +20022,7 @@ function deleteResult(id2) {
   return storedResults.delete(id2);
 }
 function clearResults() {
+  sessionGeneration++;
   storedResults.clear();
 }
 function isValidStoredData(data) {
@@ -19955,7 +20041,7 @@ function isValidStoredData(data) {
   return true;
 }
 function restoreFromSession(ctx) {
-  storedResults.clear();
+  clearResults();
   const now = Date.now();
   pruneExpiredFetchCache(now);
   for (const entry of ctx.sessionManager.getBranch()) {
@@ -23466,6 +23552,7 @@ var STALE_THRESHOLD_MS = 3e4;
 var WATCHDOG_INTERVAL_MS = 1e3;
 var MAX_BODY_SIZE = 64 * 1024;
 function sendJson(res, status, payload) {
+  if (res.destroyed || res.writableEnded) return;
   res.writeHead(status, {
     "Content-Type": "application/json",
     "Cache-Control": "no-store"
@@ -23474,7 +23561,7 @@ function sendJson(res, status, payload) {
 }
 function parseJSONBody(req) {
   return new Promise((resolve2, reject) => {
-    let body = "";
+    const chunks = [];
     let size = 0;
     req.on("data", (chunk) => {
       size += chunk.length;
@@ -23483,22 +23570,25 @@ function parseJSONBody(req) {
         reject(new Error("Request body too large"));
         return;
       }
-      body += chunk.toString();
+      chunks.push(Buffer.from(chunk));
     });
     req.on("end", () => {
       try {
-        resolve2(JSON.parse(body));
+        resolve2(JSON.parse(Buffer.concat(chunks).toString("utf8")));
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         reject(new Error(`Invalid JSON: ${message}`));
       }
     });
     req.on("error", reject);
+    req.on("aborted", () => reject(new Error("Request aborted")));
   });
 }
 async function parseBodyOrSend(req, res) {
   try {
-    return await parseJSONBody(req);
+    const value = await parseJSONBody(req);
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid body");
+    return value;
   } catch (err) {
     const message = err instanceof Error ? err.message : "Invalid body";
     const status = message === "Request body too large" ? 413 : 400;
@@ -23744,7 +23834,7 @@ data: ${JSON.stringify(data)}
             }
           }
         }, 15e3);
-        req.on("close", () => {
+        res.on("close", () => {
           if (sseResponse === res) sseResponse = null;
         });
         return;
@@ -23823,6 +23913,10 @@ data: ${JSON.stringify(data)}
         touchHeartbeat();
         try {
           const results = await callbacks.onAddSearch(trimmedQuery, provider);
+          if (completed) {
+            sendJson(res, 409, { ok: false, error: "Session closed" });
+            return;
+          }
           if (results.length === 0) throw new Error("Search returned no provider results");
           const entries = results.map((result, index) => ({
             ...result,
@@ -23832,6 +23926,10 @@ data: ${JSON.stringify(data)}
           callbacks.onAddSearchResults(entries);
           sendJson(res, 200, { ok: true, ...entries[0], entries });
         } catch (err) {
+          if (completed) {
+            sendJson(res, 409, { ok: false, error: "Session closed" });
+            return;
+          }
           const message = err instanceof Error ? err.message : "Search failed";
           const entry = {
             queryIndex: qi2,
@@ -23877,6 +23975,9 @@ data: ${JSON.stringify(data)}
         abortInFlightSummarize();
         const controller = new AbortController();
         summarizeAbortController = controller;
+        res.on("close", () => {
+          if (!res.writableEnded) controller.abort();
+        });
         const requestId = ++summarizeRequestSeq;
         try {
           const result = await callbacks.onSummarize(parsed.indices, controller.signal, model, feedback);
@@ -23914,7 +24015,9 @@ data: ${JSON.stringify(data)}
           return;
         }
         const controller = new AbortController();
-        req.on("close", () => controller.abort());
+        res.on("close", () => {
+          if (!res.writableEnded) controller.abort();
+        });
         touchHeartbeat();
         try {
           const rewritten = await callbacks.onRewriteQuery(query.trim(), controller.signal);
@@ -24012,7 +24115,8 @@ data: ${JSON.stringify(data)}
         reject(new Error("Curator server: invalid address"));
         return;
       }
-      const url = `http://${networkConfig.host}:${addr.port}/?session=${sessionToken}`;
+      const host = networkConfig.host.includes(":") && !networkConfig.host.startsWith("[") ? `[${networkConfig.host}]` : networkConfig.host;
+      const url = `http://${host}:${addr.port}/?session=${encodeURIComponent(sessionToken)}`;
       watchdog = setInterval(() => {
         if (completed) return;
         if (!browserConnected) {
@@ -24042,6 +24146,7 @@ data: ${JSON.stringify(data)}
             server.close();
           } catch {
           }
+          server.closeAllConnections();
           if (wasOpen) {
             setImmediate(() => callbacks.onCancel("stale"));
           }
@@ -24422,7 +24527,7 @@ import { randomUUID as randomUUID3 } from "node:crypto";
 import { execFileSync as execFileSync3, spawn as spawn3 } from "node:child_process";
 import { createRequire } from "node:module";
 import { platform } from "node:os";
-import { existsSync as existsSync24, readFileSync as readFileSync25, writeFileSync as writeFileSync3, mkdirSync as mkdirSync3 } from "node:fs";
+import { existsSync as existsSync23, readFileSync as readFileSync25, writeFileSync as writeFileSync3, mkdirSync as mkdirSync3 } from "node:fs";
 import { join as join7 } from "node:path";
 init_gemini_api();
 init_parallel_mcp();
@@ -24543,158 +24648,6 @@ function registerCuratorRunLifecycle(pi2) {
   return state;
 }
 
-// source-check.ts
-import { createHash as createHash2 } from "node:crypto";
-var OFFICIAL_DOCS_HOSTS = /^(developers\.|docs\.|learn\.|reference\.)|\.github\.io$/i;
-var OFFICIAL_DOCS_PATHS = /\/(docs?|reference)(\/|\b)/i;
-var VENDOR_DOCS_PATHS = /\/(documentation|docs?)\//i;
-var REPO_ISSUE_PATHS = /\/(issues|pull|pulls)\//i;
-var BLOG_HOSTS = /(medium\.com|substack\.com|dev\.to|hashnode\.)/i;
-var BLOG_PATHS = /\/blogs?\//i;
-var FORUM_HOSTS = /(stackoverflow\.com|serverfault\.com|superuser\.com|discourse\.|community\.)/i;
-var FORUM_PATHS = /\/(forum|forums|threads)\//i;
-var NEWS_HOSTS = /(reuters\.com|bloomberg\.com|techcrunch\.com|theverge\.com|arstechnica\.com|wired\.com|cnet\.com|zdnet\.com)/i;
-var NEWS_PATHS = /\/news(\/|$)/i;
-function classifySource(url) {
-  let host = "";
-  let path = "";
-  try {
-    const parsed = new URL(url);
-    host = parsed.hostname;
-    path = parsed.pathname;
-  } catch {
-    return "unknown";
-  }
-  if (REPO_ISSUE_PATHS.test(path)) return "repo_issue";
-  if (OFFICIAL_DOCS_HOSTS.test(host) || OFFICIAL_DOCS_PATHS.test(path)) return "official_docs";
-  if (VENDOR_DOCS_PATHS.test(path)) return "vendor_docs";
-  if (NEWS_HOSTS.test(host) || NEWS_PATHS.test(path)) return "news";
-  if (FORUM_HOSTS.test(host) || FORUM_PATHS.test(path)) return "forum";
-  if (BLOG_HOSTS.test(host) || BLOG_PATHS.test(path)) return "blog";
-  return "unknown";
-}
-function hashContent(text) {
-  return `sha256:${createHash2("sha256").update(text, "utf8").digest("hex")}`;
-}
-function tokenize(value) {
-  return [...new Set(value.toLowerCase().split(/[^a-z0-9]+/).filter((term) => term.length > 3))];
-}
-function extractRelevantSpans(content, hint) {
-  const sentences = [];
-  const sentencePattern = /[^.!?]+(?:[.!?]+(?=\s|$)|$)/g;
-  for (const match of content.matchAll(sentencePattern)) {
-    const raw = match[0];
-    const text = raw.trim();
-    if (text.length > 0 && text.length <= 400) {
-      const start = (match.index ?? 0) + raw.indexOf(text);
-      sentences.push({ text, start, end: start + text.length });
-    }
-  }
-  const terms = tokenize(hint);
-  if (terms.length === 0) return [];
-  return sentences.map((sentence, index) => ({ sentence, index, score: terms.filter((term) => sentence.text.toLowerCase().includes(term)).length })).filter((item) => item.score > 0).sort((a, b) => b.score - a.score || a.index - b.index).slice(0, 3).map(({ sentence }) => sentence);
-}
-function passageId(sourceRank, index) {
-  return `p-${sourceRank}-${index}`;
-}
-function buildPassages(sources, fetched = [], hint = "") {
-  const passages = [];
-  const fetchedByUrl = new Map(fetched.map((item) => [item.url, item]));
-  for (const source of sources) {
-    if (source.snippet) {
-      passages.push({
-        passage_id: passageId(source.rank, 0),
-        source_url: source.url,
-        source_rank: source.rank,
-        text: source.snippet,
-        content_hash: hashContent(source.snippet)
-      });
-    }
-    const page = fetchedByUrl.get(source.url);
-    if (page && !page.error && page.content) {
-      const passageHint = source.snippet?.trim() || hint;
-      for (const [index, span] of extractRelevantSpans(page.content, passageHint).entries()) {
-        passages.push({
-          passage_id: passageId(source.rank, index + 1),
-          source_url: source.url,
-          source_rank: source.rank,
-          text: span.text,
-          extraction_span: { start: span.start, end: span.end },
-          content_hash: hashContent(span.text)
-        });
-      }
-    }
-  }
-  return passages;
-}
-function assessClaim(claim, passages) {
-  if (passages.length === 0) {
-    return { claim, status: "missing-evidence", supporting_passages: [], contradicting_passages: [], rationale: "No passages were retrieved for the claim.", confidence: 0.2 };
-  }
-  return {
-    claim,
-    status: "unclear",
-    supporting_passages: [],
-    contradicting_passages: [],
-    rationale: "Passages were retrieved, but automated semantic support or contradiction assessment is unavailable; review the cited passages manually.",
-    confidence: 0.3
-  };
-}
-function buildResearchArtifact(input) {
-  const filters = input.domainFilter ?? [];
-  const fetchedByUrl = new Map((input.fetched ?? []).map((page) => [page.url, page]));
-  const sources = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (const [index, result] of input.results.entries()) {
-    if (seen.has(result.url)) continue;
-    seen.add(result.url);
-    const page = fetchedByUrl.get(result.url);
-    const fetched = Boolean(page && !page.error);
-    sources.push({
-      rank: result.rank ?? index + 1,
-      url: result.url,
-      title: result.title,
-      snippet: result.snippet,
-      quality: classifySource(result.url),
-      fetched,
-      ...page ? { fetch_timestamp: Date.now() } : {},
-      ...page && !page.error ? { content_hash: hashContent(page.content) } : {},
-      ...page?.error ? { fetch_error: page.error } : {}
-    });
-  }
-  const passages = buildPassages(sources, input.fetched, input.query);
-  const domainInclude = filters.filter((domain) => !domain.startsWith("-"));
-  const domainExclude = filters.filter((domain) => domain.startsWith("-")).map((domain) => domain.slice(1));
-  return {
-    id: generateId(),
-    type: "research",
-    timestamp: Date.now(),
-    query: input.query,
-    sources,
-    passages,
-    ...input.provider !== void 0 ? { provider: input.provider } : {},
-    ...input.summary !== void 0 ? { summary: input.summary } : {},
-    ...passages.length > 0 ? { content_hash: hashContent(passages.map((passage) => passage.text).join("\n")) } : {},
-    filters: {
-      ...input.recency !== void 0 ? { recency: input.recency } : {},
-      domain_include: domainInclude,
-      domain_exclude: domainExclude
-    }
-  };
-}
-function withClaimAssessment(artifact, claims) {
-  return { ...artifact, claims: claims.map((claim) => assessClaim(claim, artifact.passages)) };
-}
-function storeResearchArtifact(artifact) {
-  if (!artifact.id) throw new Error("Research artifact id must not be empty");
-  storeResult(artifact.id, { id: artifact.id, type: "research", timestamp: artifact.timestamp, artifact });
-}
-function getResearchArtifact(id2) {
-  const data = getResult(id2);
-  if (!data || data.type !== "research" || !data.artifact || typeof data.artifact !== "object") return null;
-  return data.artifact;
-}
-
 // index.ts
 function StringEnum(values, options) {
   return Type.Unsafe({
@@ -24748,22 +24701,21 @@ function parseConfigRoot(raw) {
   return parsed;
 }
 function loadConfig13() {
-  if (!existsSync24(WEB_SEARCH_CONFIG_PATH3)) return {};
+  if (!existsSync23(WEB_SEARCH_CONFIG_PATH3)) return {};
   return parseConfigRoot(readFileSync25(WEB_SEARCH_CONFIG_PATH3, "utf-8"));
 }
 function saveConfig(updates) {
   let config = {};
-  if (existsSync24(WEB_SEARCH_CONFIG_PATH3)) {
+  if (existsSync23(WEB_SEARCH_CONFIG_PATH3)) {
     config = parseConfigRoot(readFileSync25(WEB_SEARCH_CONFIG_PATH3, "utf-8"));
   }
   Object.assign(config, updates);
   const dir = getWebSearchConfigDir();
-  if (!existsSync24(dir)) mkdirSync3(dir, { recursive: true });
+  if (!existsSync23(dir)) mkdirSync3(dir, { recursive: true });
   writeFileSync3(WEB_SEARCH_CONFIG_PATH3, JSON.stringify(config, null, 2) + "\n");
 }
 var DEFAULT_TOOL_NAMES = {
   webSearch: "web_search",
-  sourceCheck: "source_check",
   fetchContent: "fetch_content",
   getSearchContent: "get_search_content"
 };
@@ -24815,16 +24767,10 @@ function searchProviderSchema(description, allowedProviders) {
 function isToolEnabled(config, key) {
   const override = config.tools?.[key]?.enabled;
   if (typeof override === "boolean") return override;
-  return key !== "webSearch" && key !== "sourceCheck" || config.webSearch?.enabled !== false;
+  return key !== "webSearch" || config.webSearch?.enabled !== false;
 }
 function isCommandEnabled(config, name) {
   return config.commands?.[name]?.enabled !== false;
-}
-function joinToolNames(names) {
-  if (names.length === 0) return "stored content";
-  if (names.length === 1) return names[0];
-  if (names.length === 2) return `${names[0]} or ${names[1]}`;
-  return `${names.slice(0, -1).join(", ")}, or ${names[names.length - 1]}`;
 }
 function resolveToolNames(config) {
   if (config.toolNames !== void 0 && (!config.toolNames || typeof config.toolNames !== "object" || Array.isArray(config.toolNames))) {
@@ -25016,6 +24962,11 @@ function resolveProvider(provider, available, options, preferOpenAICodexDefault 
 }
 var pendingFetches = /* @__PURE__ */ new Map();
 var sessionActive = false;
+var foregroundOperations = /* @__PURE__ */ new Set();
+function abortForegroundOperations() {
+  for (const controller of foregroundOperations) controller.abort(new Error("Web operation cancelled after session or branch change"));
+  foregroundOperations.clear();
+}
 var widgetVisible = false;
 var widgetUnsubscribe = null;
 var pendingCurates = /* @__PURE__ */ new Map();
@@ -25102,26 +25053,6 @@ No sources returned.` : "No results found.";
   output += results.map((r, i) => `${i + 1}. ${r.title}
    ${r.url}`).join("\n\n");
   return output;
-}
-function formatSourceCheckResult(artifact, getSearchContentTool = DEFAULT_TOOL_NAMES.getSearchContent) {
-  const assessment = artifact.claims?.[0];
-  const lines = [`# Source check: ${artifact.query}`, ""];
-  if (assessment) {
-    lines.push(`**Status:** ${assessment.status} (confidence ${assessment.confidence.toFixed(2)})`);
-    lines.push(`**Rationale:** ${assessment.rationale}`);
-    if (assessment.supporting_passages.length > 0) lines.push(`**Supporting passages:** ${assessment.supporting_passages.join(", ")}`);
-    if (assessment.contradicting_passages.length > 0) lines.push(`**Contradicting passages:** ${assessment.contradicting_passages.join(", ")}`);
-    lines.push("");
-  }
-  if (artifact.sources.length > 0) {
-    lines.push("## Sources");
-    for (const source of artifact.sources) lines.push(`${source.rank}. [${source.quality}] ${source.title}
-   ${source.url}`);
-    lines.push("");
-  }
-  if (artifact.errors?.length) lines.push(`Search errors: ${artifact.errors.map((entry) => `${entry.query}: ${entry.error}`).join("; ")}`);
-  lines.push(getSearchContentTool ? `Artifact responseId: ${artifact.id} (retrievable via ${getSearchContentTool}).` : `Artifact responseId: ${artifact.id}. Content retrieval is not registered.`);
-  return lines.join("\n");
 }
 function duplicateQuerySet(results) {
   const counts = /* @__PURE__ */ new Map();
@@ -25269,7 +25200,7 @@ function findGlimpseMjs() {
   try {
     const globalRoot = execFileSync3("npm", ["root", "-g"], { encoding: "utf-8" }).trim();
     const entry = join7(globalRoot, "glimpseui", "src", "glimpse.mjs");
-    if (existsSync24(entry)) return entry;
+    if (existsSync23(entry)) return entry;
   } catch {
   }
   return null;
@@ -25396,6 +25327,7 @@ function formatEntryLine(entry, theme) {
   return `${typeStr.padEnd(4)} ${target.padEnd(32)} ${statusStr.padStart(5)} ${duration.padStart(5)} ${indicator}`;
 }
 function handleSessionChange(ctx) {
+  abortForegroundOperations();
   abortPendingFetches();
   closeCurator();
   clearCloneCache();
@@ -25410,6 +25342,23 @@ function handleSessionChange(ctx) {
   }
 }
 function index_default(pi2) {
+  const registerSessionTool = (tool) => {
+    pi2.registerTool({ ...tool, async execute(callId, params, signal, onUpdate, ctx) {
+      const controller = new AbortController();
+      foregroundOperations.add(controller);
+      const combined = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+      try {
+        return await withResultSession(async () => {
+          combined.throwIfAborted();
+          const result = await tool.execute(callId, params, combined, onUpdate, ctx);
+          combined.throwIfAborted();
+          return result;
+        });
+      } finally {
+        foregroundOperations.delete(controller);
+      }
+    } });
+  };
   const initConfig = loadConfigForExtensionInit();
   const fetchModeConfig = resolveFetchModeConfig(initConfig);
   const allowedSearchProviders = initConfig.webSearch?.allowedProviders === void 0 ? RESOLVED_SEARCH_PROVIDERS : getAllowedSearchProviders();
@@ -25419,12 +25368,10 @@ function index_default(pi2) {
   const curatorRunState = registerCuratorRunLifecycle(pi2);
   const toolNames = resolveToolNames(initConfig);
   const webSearchEnabled = isToolEnabled(initConfig, "webSearch");
-  const sourceCheckEnabled = isToolEnabled(initConfig, "sourceCheck");
   const fetchContentEnabled = isToolEnabled(initConfig, "fetchContent");
   const getSearchContentEnabled = isToolEnabled(initConfig, "getSearchContent");
   const webToolNames = [
     ...webSearchEnabled ? [toolNames.webSearch] : [],
-    ...sourceCheckEnabled ? [toolNames.sourceCheck] : [],
     ...fetchContentEnabled ? [toolNames.fetchContent] : [],
     ...getSearchContentEnabled ? [toolNames.getSearchContent] : []
   ];
@@ -25439,11 +25386,10 @@ function index_default(pi2) {
     ...webSearchEnabled ? { webSearch: toolNames.webSearch } : {},
     ...fetchContentEnabled ? { fetchContent: toolNames.fetchContent } : {}
   };
-  const storedContentSources = joinToolNames([
+  const storedContentSources = [
     ...webSearchEnabled ? [toolNames.webSearch] : [],
-    ...sourceCheckEnabled ? [toolNames.sourceCheck] : [],
     ...fetchContentEnabled ? [toolNames.fetchContent] : []
-  ]);
+  ].join(" or ") || "stored content";
   const searchQueryDescription = webSearchEnabled ? `Get content for this query (${toolNames.webSearch})` : "Get content for a stored search query";
   const fetchContentStorageNote = getSearchContentEnabled ? `Full original content is stored for retrieval with ${toolNames.getSearchContent}.` : "Full original content is stored internally, but the retrieval tool is not registered.";
   const fetchModeDescription = fetchModeConfig.allowedModes.map((mode) => `${mode}${mode === fetchModeConfig.defaultMode ? " (default)" : ""}: ${FETCH_MODE_DESCRIPTIONS[mode]}`).join("; ");
@@ -26064,6 +26010,7 @@ Open manually: ${handle.url}` }],
   pi2.on("session_start", (_event, ctx) => handleWebSessionChange(ctx));
   pi2.on("session_tree", (_event, ctx) => handleWebSessionChange(ctx));
   pi2.on("session_shutdown", () => {
+    abortForegroundOperations();
     sessionActive = false;
     abortPendingFetches();
     closeCurator();
@@ -26074,7 +26021,7 @@ Open manually: ${handle.url}` }],
     activityMonitor.clear();
     widgetVisible = false;
   });
-  if (webSearchEnabled) pi2.registerTool({
+  if (webSearchEnabled) registerSessionTool({
     name: toolNames.webSearch,
     label: "Web Search",
     description: "Search the web with source-linked results and responseId for stored content. Provider arrays run concurrently; omit provider for the configured default. includeContent fetches pages asynchronously. workflow: none (default), summary-review (browser curator), auto-summary (generated summary).",
@@ -26583,96 +26530,7 @@ Open manually: ${handle.url}` }],
       return new Text(lines.join("\n"), 0, 0);
     }
   });
-  if (sourceCheckEnabled) pi2.registerTool({
-    name: toolNames.sourceCheck,
-    label: "Source Check",
-    description: "Gather web sources for a claim and return a bounded machine-readable research artifact with exact passage citations for manual review.",
-    promptSnippet: "Gather structured source evidence and passage-level citations for manual semantic review of a claim.",
-    parameters: Type.Object({
-      claim: Type.String({ description: "The assertion to gather web sources for." }),
-      queries: Type.Optional(Type.Array(Type.String(), { description: "Search queries (default: the claim)." })),
-      numResults: Type.Optional(Type.Integer({ minimum: 1, maximum: 20, description: "Results per query (default: 5, max: 20)." })),
-      fetchContent: Type.Optional(Type.Boolean({ description: "Fetch up to 5 result pages for exact passage extraction." })),
-      recencyFilter: Type.Optional(StringEnum(["day", "week", "month", "year"], { description: "Filter by recency." })),
-      domainFilter: Type.Optional(Type.Array(Type.String(), { description: "Limit to domains; prefix with - to exclude." })),
-      provider: Type.Optional(searchProviderSchema(`Search provider or non-empty list of allowed providers to search simultaneously; ${allPolicyDescription}`, allowedSearchProviders)),
-      proxy: Type.Optional(Type.String({
-        description: "HTTP(S)/SOCKS proxy for search and page requests; empty string forces direct access."
-      }))
-    }),
-    async execute(_callId, params, signal, _onUpdate, ctx) {
-      return runWithProxy(typeof params.proxy === "string" ? params.proxy : void 0, async () => {
-        const claim = typeof params.claim === "string" ? params.claim.trim() : "";
-        if (!claim) {
-          return { content: [{ type: "text", text: "Error: 'claim' is required." }], details: { error: "Missing claim" } };
-        }
-        const requestedQueries = Array.isArray(params.queries) ? params.queries.filter((query) => typeof query === "string").map((query) => query.trim()).filter(Boolean) : [];
-        const queries = (requestedQueries.length > 0 ? requestedQueries : [claim]).slice(0, 8);
-        const numResults = typeof params.numResults === "number" && Number.isFinite(params.numResults) ? Math.min(20, Math.max(1, Math.floor(params.numResults))) : 5;
-        const domainFilter = Array.isArray(params.domainFilter) ? params.domainFilter.filter((domain) => typeof domain === "string") : void 0;
-        const recencyFilter = normalizeRecencyFilter(params.recencyFilter);
-        const resultsByUrl = /* @__PURE__ */ new Map();
-        const summaries = [];
-        const errors = [];
-        let provider;
-        for (const query of queries) {
-          if (signal?.aborted) break;
-          try {
-            const response = await search(query, {
-              provider: resolveRequestedProvider(params.provider),
-              numResults,
-              recencyFilter,
-              domainFilter,
-              signal,
-              extensionContext: ctx
-            });
-            if (signal?.aborted) break;
-            provider ??= response.provider;
-            if (response.answer) summaries.push(`${query}: ${response.answer}`);
-            for (const result of response.results) {
-              if (!resultsByUrl.has(result.url)) resultsByUrl.set(result.url, result);
-            }
-          } catch (err) {
-            if (signal?.aborted || isAbortError6(err)) break;
-            errors.push({ query, error: err instanceof Error ? err.message : String(err) });
-          }
-        }
-        const results = [...resultsByUrl.values()].slice(0, 20).map((result, index) => ({ ...result, rank: index + 1 }));
-        let fetched = [];
-        if (params.fetchContent && results.length > 0) {
-          const urls = results.slice(0, 5).map((result) => result.url);
-          try {
-            fetched = await fetchAllContent2(urls, signal, withRegisteredFetchOptions(void 0, registeredToolNames, typeof params.proxy === "string" ? params.proxy : void 0));
-          } catch (err) {
-            if (signal?.aborted || isAbortError6(err)) throw err;
-            fetched = urls.map((url) => ({ url, title: "", content: "", error: err instanceof Error ? err.message : String(err) }));
-          }
-        }
-        const artifact = withClaimAssessment(buildResearchArtifact({
-          query: claim,
-          provider,
-          summary: summaries.length > 0 ? summaries.join("\n\n") : void 0,
-          results,
-          fetched,
-          recency: recencyFilter,
-          domainFilter
-        }), [claim]);
-        if (errors.length > 0) artifact.errors = errors;
-        storeResearchArtifact(artifact);
-        pi2.appendEntry("web-search-results", {
-          id: artifact.id,
-          type: "research",
-          timestamp: artifact.timestamp,
-          artifact
-        });
-        return {
-          content: [{ type: "text", text: formatSourceCheckResult(artifact, getSearchContentEnabled ? toolNames.getSearchContent : null) }],
-          details: { responseId: artifact.id, artifact, sourceCount: artifact.sources.length, passageCount: artifact.passages.length }
-        };
-      });
-    }
-  });
-  if (fetchContentEnabled) pi2.registerTool({
+  if (fetchContentEnabled) registerSessionTool({
     name: toolNames.fetchContent,
     label: "Fetch Content",
     description: `Fetch URLs, images, GitHub repos, PDFs, or videos where supported. Modes: ${fetchModeDescription}. ${fetchContentStorageNote}`,
@@ -26964,7 +26822,7 @@ Use ${toolNames.getSearchContent}({ responseId: "${responseId}", urlIndex: 0 }) 
   });
   if (getSearchContentEnabled) {
     const maxInlineContentChars = getMaxInlineContentChars(initConfig);
-    pi2.registerTool({
+    registerSessionTool({
       name: toolNames.getSearchContent,
       label: "Get Search Content",
       description: `Retrieve bounded pages of full stored search results or fetched content, or find matching passages, from a previous ${storedContentSources} call.`,
@@ -26999,8 +26857,8 @@ Use ${toolNames.getSearchContent}({ responseId: "${responseId}", urlIndex: 0 }) 
           };
         }
         if (data.type === "research") {
-          const artifact = getResearchArtifact(params.responseId);
-          if (!artifact) {
+          const artifact = data.artifact;
+          if (!artifact || typeof artifact !== "object") {
             return {
               content: [{ type: "text", text: `Error: stored research artifact for responseId ${formatInputValue(params.responseId)} was not found. Use a responseId returned by ${storedContentSources}.` }],
               details: { error: "Artifact not found", responseId: params.responseId }
@@ -27013,7 +26871,7 @@ Use ${toolNames.getSearchContent}({ responseId: "${responseId}", urlIndex: 0 }) 
               const { text, ...findDetails } = found;
               return {
                 content: [{ type: "text", text }],
-                details: { responseId: artifact.id, type: "research", contentLength: serialized.length, findMode: params.findMode ?? "case-insensitive", ...findDetails }
+                details: { responseId: data.id, type: "research", contentLength: serialized.length, findMode: params.findMode ?? "case-insensitive", ...findDetails }
               };
             } catch (err) {
               const error = err instanceof Error ? err.message : String(err);
@@ -27048,7 +26906,7 @@ Use ${toolNames.getSearchContent}({ responseId: "${responseId}", urlIndex: 0 }) 
           const hasMore = endOffset < serialized.length;
           return {
             content: [{ type: "text", text: artifactSlice }],
-            details: { responseId: artifact.id, type: "research", contentLength: serialized.length, offset, limit, returnedChars: artifactSlice.length, nextOffset: hasMore ? endOffset : null, truncated: hasMore }
+            details: { responseId: data.id, type: "research", contentLength: serialized.length, offset, limit, returnedChars: artifactSlice.length, nextOffset: hasMore ? endOffset : null, truncated: hasMore }
           };
         }
         if (data.type === "search" && data.queries) {
@@ -27607,18 +27465,16 @@ Showing chars ${offset}-${endOffset} of ${urlData.content.length}.`;
         const ageStr = age < 60 ? `${age}m ago` : `${Math.floor(age / 60)}h ago`;
         if (r.type === "search" && r.queries) {
           const query = r.queries[0]?.query || "unknown";
-          return `[${r.id.slice(0, 6)}] "${query}" (${r.queries.length} queries) - ${ageStr}`;
+          return `[${r.id}] "${query}" (${r.queries.length} queries) - ${ageStr}`;
         }
         if (r.type === "fetch" && (r.urls || r.urlMetadata)) {
-          return `[${r.id.slice(0, 6)}] ${(r.urls ?? r.urlMetadata ?? []).length} URLs fetched - ${ageStr}`;
+          return `[${r.id}] ${(r.urls ?? r.urlMetadata ?? []).length} URLs fetched - ${ageStr}`;
         }
-        return `[${r.id.slice(0, 6)}] ${r.type} - ${ageStr}`;
+        return `[${r.id}] ${r.type} - ${ageStr}`;
       });
       const choice = await ctx.ui.select("Stored Search Results", options);
       if (!choice) return;
-      const match = choice.match(/^\[([a-z0-9]+)\]/);
-      if (!match) return;
-      const selected = results.find((r) => r.id.startsWith(match[1]));
+      const selected = results[options.indexOf(choice)];
       if (!selected) return;
       const actions = ["View details", "Delete"];
       const action = await ctx.ui.select(`Result ${selected.id.slice(0, 6)}`, actions);

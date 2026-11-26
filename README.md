@@ -76,10 +76,11 @@ node tests/session-picker.test.mjs /path/to/pi-coding-agent/lib/node_modules/pi-
 
 - `startup-logo.patch` 在启动界面显示放大的 Pi logo，同时保留版本号和可展开的启动帮助。
 
-`extensions/background-commands.ts` 提供轻量后台命令：agent 用 `bg_run` 启动，
+`background-commands` 扩展提供轻量后台命令：agent 用 `bg_run` 启动，
 命令自行结束后会自动把退出状态和保留的输出插入主会话并唤醒 agent；
 短时间内完成的多个命令会合并为一条通知，TUI 默认折叠输出，按 `Ctrl+O` 展开；
-用 `bg_status` 查询运行中进度或查看历史，用 `bg_kill` 终止任务。
+用 `bg_list` 查看当前会话中所有运行中的任务 ID、命令和耗时，
+用 `bg_status` 按必填的 `id` 查看单个任务的状态和最近输出，用 `bg_kill` 终止任务。
 用户也可在 TUI 输入 `/bg <命令>`、`/jobs [任务 ID]`、`/kill <任务 ID>`。
 启动后立即返回，命令在调用时的工作目录执行；标准输出和错误输出合并显示。
 TUI 输入框上方的 `Background` 栏只在有活动任务时出现，每行仅显示任务 ID、运行中的命令和耗时；

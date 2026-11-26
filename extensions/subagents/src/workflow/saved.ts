@@ -1,10 +1,7 @@
 /**
- * saved.ts — resolve `SubagentWorkflow({ name })` to a script on disk.
+ * saved.ts — resolve a workflow name or path to a script on disk.
  *
- * A saved workflow is a plain `.js` file whose contents are exactly what
- * `script` would have carried. Nothing is parsed here: `extractMeta` still runs
- * over the source at the call site, so a saved file and an inline one fail the
- * same way on a bad `meta` block.
+ * A saved workflow is a plain `.js` file. The caller parses its `meta` block.
  *
  * Roots mirror `loadCustomAgents` rather than inventing a fourth convention —
  * project `.pi` is the authority, the shared `.agents` workspace is an extra
@@ -19,8 +16,7 @@
  * overwrite.
  *
  * Symlinks are rejected through `safeReadFile`, and the name is whitelisted
- * before it is ever joined to a path: `name` arrives from a model, and
- * `../../etc/passwd` must not become a readable workflow.
+ * before it is ever joined to a path.
  *
  * ## Not every `.js` in the folder is a workflow
  *
@@ -104,16 +100,14 @@ export function readSavedWorkflow(name: string, cwd: string): SavedWorkflow {
       `No saved workflow named "${trimmed}". Looked in: ${roots.join(", ")}. ` +
       (known.length > 0
         ? `Available: ${known.join(", ")}.`
-        : "Save one as `<name>.js` in one of those directories, or pass `script`/`scriptPath` instead."),
+        : "Save one as `<name>.js` in one of those directories, or use `scriptPath`."),
   };
 }
 
 /**
  * Resolve a reference — a saved name, or a path — to source.
  *
- * The one place that decides what a reference means, so the tool's `name` /
- * `scriptPath` parameters and a script's nested `workflow()` cannot drift apart
- * on precedence or on what counts as a workflow.
+ * Used by the CLI flag and by a script's nested `workflow()` calls.
  */
 export function resolveWorkflowSource(
   ref: { name?: string; scriptPath?: string },
@@ -188,46 +182,4 @@ function isWorkflowFile(path: string): boolean {
   }
   const source = safeReadFile(path);
   return source !== undefined && hasMetaDeclaration(source);
-}
-
-/**
- * Resolve which source a `SubagentWorkflow` call runs.
- *
- * `scriptPath` wins over `script`, which wins over `name` — Claude Code's
- * order — and at least one is required: a call with none is a mistake worth
- * naming rather than an empty run. Lives beside {@link resolveWorkflowSource}
- * because that is the function it defers to once precedence is settled, so the
- * two cannot disagree about what a reference means.
- */
-export function resolveWorkflowScript(
-  params: { script?: string; scriptPath?: string; name?: string },
-  cwd: string,
-): { ok: true; script: string; scriptPath?: string } | { ok: false; message: string } {
-  const path = params.scriptPath?.trim();
-  if (path !== undefined && path !== "") {
-    const resolved = resolveWorkflowSource({ scriptPath: path }, cwd);
-    return resolved.ok ? { ok: true, script: resolved.script, scriptPath: resolved.path } : resolved;
-  }
-  const script = params.script;
-  if (script !== undefined && script.trim() !== "") return { ok: true, script };
-
-  // A saved workflow is the same source by another route, so it reports its
-  // file as `scriptPath`: the "edit the file and re-run" loop then works on a
-  // named workflow without the author having to find where it lives. Shared
-  // with a script's nested `workflow()`, so one definition decides what a
-  // reference means.
-  const name = params.name?.trim();
-  if (name !== undefined && name !== "") {
-    const saved = resolveWorkflowSource({ name }, cwd);
-    return saved.ok ? { ok: true, script: saved.script, scriptPath: saved.path } : saved;
-  }
-
-  const known = listSavedWorkflows(cwd);
-  return {
-    ok: false,
-    message:
-      "Provide `script` (inline source), `scriptPath` (a file to read), or `name` (a saved workflow). " +
-      "`scriptPath` takes precedence, then `script`, then `name`." +
-      (known.length > 0 ? ` Saved workflows: ${known.join(", ")}.` : ""),
-  };
 }

@@ -32,14 +32,6 @@
     # 导致包内 SSRF DNS 预检拦截所有抓取。仅放行该代理合成网段
     # （私网/localhost/字面 IP 仍被拦截，安全语义不变）。
     # 本地 pi-web-access 已移除 Gemini Web 和浏览器 Cookie 提取。
-    ".pi/agent/web-search.json".text = ''
-      {
-        "ssrf": {
-          "allowRanges": ["198.18.0.0/15"]
-        }
-      }
-    '';
-
     ".pi/agent/models.json".source = ./models.json;
   };
 }

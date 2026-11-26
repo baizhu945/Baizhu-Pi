@@ -382,7 +382,7 @@ export default function (pi: ExtensionAPI) {
     label: "TaskCreate",
     description: "Create one pending task with a subject and requirements. Check TaskList to avoid duplicates. Set dependencies with TaskUpdate.",
     promptGuidelines: [
-      "Use task tracking when helpful for multi-step work.",
+      "Use task tracking when helpful for multi-step work. Split complex work into several steps. Create one task for one step.",
       "Use in_progress while working; completed only when done.",
     ],
     parameters: Type.Object({

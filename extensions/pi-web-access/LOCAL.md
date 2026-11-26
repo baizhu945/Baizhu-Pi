@@ -2,11 +2,12 @@
 
 This local build requires Node 24 or newer (Pi's Nix package uses Node 24).
 It retains local PDF extraction, Gemini API/ADC, videos, GitHub extraction,
-the curator, source checking, and these 12 search providers: OpenAI, Exa,
+the curator, and these 12 search providers: OpenAI, Exa,
 Gemini API/ADC, Kimi, xAI, Baizhi, Z.ai, DuckDuckGo, AnySearch, Parallel MCP,
 SearXNG and Firecrawl.
 
-The four web tools are available directly from the first model request,
+The three web tools (`web_search`, `fetch_content`, and `get_search_content`)
+are available directly from the first model request,
 including after session restoration or navigation to an older branch.
 The loader tool and activation modes have been removed. Explicit per-tool
 disabling and alternate tool names remain supported.

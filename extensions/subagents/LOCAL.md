@@ -2,12 +2,16 @@
 
 This source is deployed by `../subagents.nix` as the local pi-subagents fork.
 
+The 0.19.0-local.6 revision removes the model-facing `SubagentWorkflow` tool.
+The 0.19.0-local.7 revision removes the manual workflow flag, menu, and settings.
+Saved workflow result cards from older sessions still render.
+
 The 0.19.0-local.2 revision adds linked Alt+W folding for tasks, above-editor
 agents and the below-editor fleet. It preserves running work and uses a single
 shortcut regardless of load order. Late-loaded widgets inherit the current
 state; disposed widgets cannot recreate timers.
 
-New/resumed/forked sessions stop the outgoing session's agents and workflows,
+New/resumed/forked sessions stop the outgoing session's agents,
 clear queued notifications and usage, and ignore late completion callbacks.
 Already-cancelled starts/resumes do not contact a model. Queued resumes remain
 interruptible. Worktree cleanup failures preserve the directory and explain its
@@ -56,6 +60,6 @@ concurrent children, retries disabled, authentication errors, ordinary service
 retries, resume, cancellation during backoff and structured output. Nix checks
 the built package with those tests and the notification renderer regressions.
 The existing completion-batching suite additionally covers inference/tool-call
-boundaries, idle parent wake-up, group/workflow delivery and RPC consumption.
+boundaries, idle parent wake-up, group delivery and RPC consumption.
 
 Further local audit: project settings use private UUID temporary files and atomic rename; malformed existing settings are preserved and save failure is surfaced by the existing UI.

@@ -6,7 +6,6 @@ const READ_ONLY_TOOL_NAMES = new Set(["read", "grep", "find", "ls"]);
 const WEB_ACCESS_TOOL_NAMES = new Set([
   "web_access",
   "web_search",
-  "source_check",
   "fetch_content",
   "get_search_content",
 ]);

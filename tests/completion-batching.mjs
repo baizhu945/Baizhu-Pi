@@ -15,6 +15,7 @@ const require = createRequire(path.join(packageDir, 'package.json'));
 const dependencies = createRequire(path.join(process.env.PI_SUBAGENTS_TEST_DEPS ?? path.join(process.env.HOME, '.pi/agent/extensions/pi-subagents'), 'index.ts'));
 const sdk = await import(pathToFileURL(path.join(packageDir, 'dist/index.js')));
 const { AssistantMessageEventStream } = await import(pathToFileURL(path.join(packageDir, 'node_modules/@earendil-works/pi-ai/dist/utils/event-stream.js')));
+const { getCurrentTools } = await import(pathToFileURL(path.join(packageDir, 'node_modules/@earendil-works/pi-ai/dist/utils/transcript.js')));
 const { createJiti } = await import(pathToFileURL(require.resolve('jiti')));
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 const textOf = content => typeof content === 'string' ? content : (content ?? []).map(part => part.text ?? '').join('\n');
@@ -47,7 +48,7 @@ async function setup(t, plugin, probeExecute, options = {}) {
   process.chdir(scratch);
   writeFileSync(path.join(agentDir, 'settings.json'), JSON.stringify({ compaction: { enabled: false }, retry: { enabled: false } }));
   writeFileSync(path.join(agentDir, 'subagents.json'), JSON.stringify({ schedulingEnabled: false, rememberAgents: false,
-    outputTranscript: false, defaultJoinMode: options.joinMode ?? 'async' }));
+    outputTranscript: false, defaultJoinMode: options.joinMode ?? 'async', workflowsEnabled: options.workflowsEnabled }));
   writeFileSync(path.join(agentDir, 'agents/completion-fixture.md'), '---\nname: completion-fixture\ndescription: Completion fixture\ntools: none\nextensions: false\nskills: false\ninherit_context: false\npersist_session: false\noutput_transcript: false\n---\nReturn the fixture result.\n');
   const jiti = createJiti(import.meta.url, { moduleCache: false, alias: {
     '@earendil-works/pi-coding-agent': path.join(packageDir, 'dist/index.js'),
@@ -60,7 +61,7 @@ async function setup(t, plugin, probeExecute, options = {}) {
     typebox: require.resolve('typebox'),
   } });
   const extensionPath = (plugin === 'background'
-    ? [path.join(sourceDir, 'extensions/background-commands.ts'), path.join(sourceDir, 'background-commands.ts')]
+    ? [path.join(sourceDir, 'extensions/background-commands/background-commands.ts'), path.join(sourceDir, 'background-commands.ts')]
     : [path.join(sourceDir, 'subagents/index.ts'), path.join(sourceDir, 'pi-subagents/index.ts')])
     .find(existsSync);
   assert(extensionPath, `Could not find ${plugin} extension in ${sourceDir}`);
@@ -97,9 +98,11 @@ async function setup(t, plugin, probeExecute, options = {}) {
   await session.bindExtensions({ mode: 'sdk', onError: error => { throw new Error(JSON.stringify(error)); } });
   await session.setModel(session._modelRuntime.getModel(providerName, 'fixture'));
   const requests = [];
+  const modelTools = [];
   let releaseParent;
   session.agent.streamFunction = (model, context) => {
     requests.push(context.messages);
+    modelTools.push((context.tools ?? getCurrentTools(context.messages)).map(tool => tool.name));
     const stream = new AssistantMessageEventStream();
     if (requests.length === 1) releaseParent = content => finish(stream, model, content);
     else queueMicrotask(() => finish(stream, model));
@@ -141,9 +144,73 @@ async function setup(t, plugin, probeExecute, options = {}) {
     if (savedAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = savedAgentDir;
     if (savedOffline === undefined) delete process.env.PI_OFFLINE; else process.env.PI_OFFLINE = savedOffline;
   });
-  return { session, requests, execute, notifications, api, children, complete: plugin === 'background' ? completeBackground : complete,
+  return { session, loader, requests, modelTools, execute, notifications, api, children, complete: plugin === 'background' ? completeBackground : complete,
     async startParent() { const done = session.prompt('parent fixture'); await until(() => releaseParent); return { done, release: releaseParent }; } };
 }
+
+test('background: bg_list reports every running command to the model', { timeout: 20000 }, async t => {
+  const h = await setup(t, 'background');
+  assert.equal(textOf((await h.execute('bg_list', {})).content), 'No running background jobs');
+  const parent = await h.startParent();
+  await h.complete('CHILD_FINISHED');
+  const running = [];
+  for (let index = 0; index < 7; index++) {
+    const command = `: bg-list-${index}\nexec sleep 60`;
+    const started = await h.execute('bg_run', { command });
+    running.push({ id: textOf(started.content).split(' ')[0], command });
+  }
+  await wait(1100);
+  parent.release([{ type: 'toolCall', id: 'list', name: 'bg_list', arguments: {} }]);
+  await parent.done;
+  assert(h.modelTools[0].includes('bg_list'));
+  const response = h.session.messages.find(message => message.role === 'toolResult' && message.toolCallId === 'list');
+  assert(response && !response.isError);
+  const rows = textOf(response.content).split('\n\n');
+  assert.equal(rows.length, running.length);
+  for (const [index, { id, command }] of running.entries()) {
+    const [header, ...lines] = rows[index].split('\n');
+    assert.match(header, new RegExp(`^${id} [1-9]\\d*s$`));
+    assert.equal(lines.join('\n'), `command: ${command}`);
+  }
+});
+
+test('background: bg_status requires an ID and returns output for one job', { timeout: 20000 }, async t => {
+  const h = await setup(t, 'background');
+  const parent = await h.startParent();
+  const id = await h.complete('CHILD_FIRST_TAIL');
+  const otherId = await h.complete('CHILD_OTHER_OUTPUT');
+  parent.release([
+    { type: 'toolCall', id: 'missing', name: 'bg_status', arguments: {} },
+    { type: 'toolCall', id: 'empty', name: 'bg_status', arguments: { id: '' } },
+    { type: 'toolCall', id: 'unknown', name: 'bg_status', arguments: { id: 'unknown' } },
+    { type: 'toolCall', id: 'valid', name: 'bg_status', arguments: { id, maxChars: 4 } },
+  ]);
+  await parent.done;
+  const results = new Map(h.session.messages.filter(message => message.role === 'toolResult')
+    .map(message => [message.toolCallId, message]));
+  for (const callId of ['missing', 'empty']) {
+    const response = results.get(callId);
+    assert(response?.isError);
+    assert.match(textOf(response.content), /Validation failed for tool "bg_status":[\s\S]*id/);
+  }
+  const unknown = results.get('unknown');
+  assert(unknown?.isError);
+  assert.match(textOf(unknown.content), /Unknown background job: unknown/);
+  const valid = results.get('valid');
+  assert(valid && !valid.isError);
+  const output = textOf(valid.content);
+  assert(output.startsWith(`${id} exited `));
+  assert.match(output, /showing tail\):\nAIL\n$/);
+  assert(!output.includes(otherId));
+
+  const jobs = h.session.extensionRunner.getCommand('jobs');
+  const notices = [];
+  const ctx = { ui: { notify: message => notices.push(message) } };
+  await jobs.handler('', ctx);
+  assert(notices[0].includes(id) && notices[0].includes(otherId));
+  await jobs.handler(id, ctx);
+  assert.match(notices[1], /output .*:\nCHILD_FIRST_TAIL\n$/);
+});
 
 for (const plugin of ['background', 'subagents']) {
   test(`${plugin}: staggered completions during inference arrive after one tool call`, { timeout: 20000 }, async t => {
@@ -220,21 +287,48 @@ test('subagents: grouped and independent results share one delivery', { timeout:
   assert.equal(h.notifications()[0].details.others.length, 2);
 });
 
-test('subagents: workflow and agent results share one delivery', { timeout: 20000 }, async t => {
-  const h = await setup(t, 'subagents');
-  const parent = await h.startParent();
-  const started = await h.execute('SubagentWorkflow', {
-    script: 'export const meta = { name: "Fixture", description: "Completion fixture" };\nreturn "WORKFLOW_RESULT";',
+test('subagents: legacy settings cannot restore workflow tools, flags, or menus', { timeout: 20000 }, async t => {
+  const h = await setup(t, 'subagents', undefined, { workflowsEnabled: true });
+  sdk.initTheme('dark', false);
+  const extension = h.loader.getExtensions().extensions.find(extension => extension.commands.has('agents'));
+  assert(extension);
+  assert(!extension.flags.has('subagents-workflow-file'));
+  const renderHistory = extension.entryRenderers.get('subagents:workflow');
+  assert(renderHistory);
+  const savedResult = renderHistory({ data: { name: 'Historical workflow', status: 'completed',
+    startTime: 1000, endTime: 2000, progress: [], agentCount: 0, totalTokens: 0 } },
+  {}, { fg: (_color, text) => text, bold: text => text });
+  assert.match(savedResult.render(120).join('\n'), /Historical workflow/);
+  let menuVisits = 0;
+  let settingsRendered = false;
+  await extension.commands.get('agents').handler('', {
+    cwd: process.cwd(),
+    ui: {
+      async select(title, options) {
+        assert.equal(title, 'Agents');
+        assert(!options.some(option => option.startsWith('Workflows')));
+        assert(options.some(option => option.startsWith('Agent types')));
+        assert(options.includes('Settings'));
+        return menuVisits++ === 0 ? 'Settings' : undefined;
+      },
+      async custom(factory) {
+        const settings = factory(undefined, undefined, undefined, () => {});
+        const screen = settings.render(120).join('\n');
+        assert.match(screen, /Scheduling/);
+        assert.doesNotMatch(screen, /Workflows/i);
+        settingsRendered = true;
+      },
+    },
   });
-  assert(started.details?.taskId, textOf(started.content));
-  await wait(350);
-  await h.complete('CHILD_ONE');
-  parent.release([{ type: 'toolCall', id: 'probe', name: 'completion_probe', arguments: {} }]);
+  assert(settingsRendered);
+  const parent = await h.startParent();
+  parent.release([{ type: 'text', text: 'done' }]);
   await parent.done;
-  assert.equal(h.notifications().length, 1);
-  assert.equal(h.requests.length, 2);
-  assert.match(textOf(h.notifications()[0].content), /WORKFLOW_RESULT/);
-  assert.match(textOf(h.notifications()[0].content), /CHILD_ONE/);
+  for (const names of [h.api.getAllTools().map(tool => tool.name), h.modelTools[0]]) {
+    assert(!names.includes('SubagentWorkflow'));
+    assert(names.includes('Agent'));
+    assert(names.includes('steer_subagent'));
+  }
 });
 
 test('subagents: RPC consumption removes one result from the pending batch', { timeout: 20000 }, async t => {

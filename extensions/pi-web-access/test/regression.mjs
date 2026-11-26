@@ -20,6 +20,8 @@ for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "htt
 process.env.NO_PROXY = "*";
 const config = {
   workflow: "none", pdf: { provider: "unpdf" },
+  tools: { sourceCheck: { enabled: true } },
+  toolNames: { sourceCheck: "legacy_research_tool" },
   fetchRouting: { providers: ["http"], allowRemoteHostedProviders: false },
   searxngBaseUrl: "https://search.example.com", firecrawlBaseUrl: "https://firecrawl.example.com",
   crawl4aiBaseUrl: "https://crawl.example.com", brightdataSerpZone: "fixture_zone",
@@ -28,6 +30,8 @@ const config = {
 };
 for (const name of ["openai", "parallel", "firecrawl", "exa", "gemini", "anysearch", "xai", "baizhi", "zai"]) config[name + "ApiKey"] = "fixture-key";
 fs.writeFileSync(path.join(agentDir, "web-search.json"), JSON.stringify(config));
+const webNames = ["fetch_content", "get_search_content", "web_search"];
+const retiredNames = ["source_check", config.toolNames.sourceCheck];
 
 const require = createRequire(path.join(sdkRoot, "package.json"));
 require("node:dns").promises.lookup = async () => [{ address: "93.184.216.34", family: 4 }];
@@ -169,7 +173,7 @@ const ctx = {
 
 await check("retired packages and source modules are absent", async () => {
   for (const name of ["@modelcontextprotocol/sdk", "promise.try", "undici"]) assert(!fs.existsSync(path.join(root, "node_modules", name)), name);
-  for (const name of ["gemini-web.ts", "gemini-web-config.ts", "chrome-cookies.ts", "auth-fetch.ts", "promise-try.d.ts"]) assert(!fs.existsSync(path.join(root, name)), name);
+  for (const name of ["gemini-web.ts", "gemini-web-config.ts", "chrome-cookies.ts", "auth-fetch.ts", "promise-try.d.ts", "source-check.ts"]) assert(!fs.existsSync(path.join(root, name)), name);
   assert(fs.existsSync(path.join(root, "MCP-LICENSES.txt")));
 });
 const search = await load("gemini-search.ts");
@@ -240,10 +244,16 @@ await check("real Pi host loader discovers the published extension without error
   assert.deepEqual(loaded.warnings ?? [], []);
   const extension = loaded.extensions.find(e => e.path.startsWith(root));
   assert(extension);
-  assert.deepEqual([...extension.tools.keys()].sort(), ["fetch_content", "get_search_content", "source_check", "web_search"]);
+  assert.deepEqual([...extension.tools.keys()].sort(), webNames);
   assert(!fs.existsSync(path.join(root, "tool-activation.ts")));
   assert.deepEqual([...extension.commands.keys()].sort(), ["curator", "search", "websearch"]);
   assert(!("auth" in extension.tools.get("fetch_content").definition.parameters.properties));
+  const retrieval = extension.tools.get("get_search_content").definition;
+  for (const description of [retrieval.description, retrieval.promptSnippet, retrieval.parameters.properties.responseId.description]) {
+    assert.match(description, /web_search/);
+    assert.match(description, /fetch_content/);
+    for (const name of retiredNames) assert(!description.includes(name));
+  }
 });
 
 const tools = new Map(), commands = new Map(), hooks = new Map();
@@ -299,12 +309,12 @@ await check("published fetch tool preserves cache retrieval, paging and page-ans
   assert.equal(answered.details.successful, 1);
   assert.match(answered.content[0].text, /Fixture model answer/);
 });
-await check("published search and source-check tools produce retrievable results", async () => {
+await check("published search tool produces retrievable results", async () => {
   responseMode = "search"; provider = "exa";
   const result = await execute("web_search", { query: "fixture", provider: "exa", workflow: "none" });
   assert(result.content.some(part => part.text?.includes("Fixture")));
-  const evidence = await execute("source_check", { claim: "Fixture evidence", queries: ["fixture"], provider: "exa", fetchContent: false });
-  assert(evidence.content.some(part => part.text?.includes("Fixture")));
+  const stored = await execute("get_search_content", { responseId: result.details.searchId, queryIndex: 0 });
+  assert.match(stored.content[0].text, /Fixture article/);
 });
 
 let pdfFixture;
@@ -413,26 +423,33 @@ await check("page answering and curator summaries respect the Pi model registry"
   const summary = await generateSummaryDraft([{ query: "fixture", answer: "Fixture evidence", results: [entry] }], ctx);
   assert(summary.summary.length > 0);
 });
-await check("stored content, paging, find and source-check artifacts survive", async () => {
+await check("stored fetched content and text search remain available", async () => {
   const storage = await load("storage.ts");
   const data = storage.storeFetchedContentResult("fixture-result", { id: "fixture-result", type: "fetch", timestamp: Date.now(), urls: [{ url: entry.url, title: entry.title, content: html, error: null }] });
   assert.equal(data.type, "fetch");
   assert.match(storage.getResult("fixture-result").urls[0].content, /Fixture evidence/);
   const { findContent } = await load("content-find.ts");
   assert(findContent(html, ["Fixture evidence"], "case-insensitive").matchCount > 0);
-  const { buildResearchArtifact } = await load("source-check.ts");
-  const artifact = buildResearchArtifact({ query: "fixture", results: [entry], fetched: [], provider: "exa" });
-  assert(artifact.id);
-  assert(artifact.sources.length > 0);
 });
-await check("real Pi sessions expose all four tools immediately and on older branches", async () => {
+await check("stored research from an older session remains readable", async () => {
+  const id = "legacy-research";
+  const timestamp = Date.now();
+  const artifact = { id, type: "research", timestamp, query: "fixture", passages: [{ text: "Fixture evidence" }] };
+  sessionEntries.push({ type: "custom", customType: "web-search-results", data: { id, type: "research", timestamp, artifact } });
+  for (const handler of hooks.get("session_start") ?? []) await handler({}, ctx);
+  const page = await execute("get_search_content", { responseId: id, limit: 30 });
+  const rest = await execute("get_search_content", { responseId: id, offset: page.details.nextOffset });
+  assert.deepEqual(JSON.parse(page.content[0].text + rest.content[0].text), artifact);
+  const found = await execute("get_search_content", { responseId: id, findText: "Fixture evidence" });
+  assert.equal(found.details.matchCount, 1);
+});
+await check("real Pi sessions expose only the three retained web tools on new and older branches", async () => {
   const sdk = await import(pathToFileURL(path.join(sdkRoot, "dist/index.js")));
   const settingsManager = sdk.SettingsManager.inMemory({ packages: [root] });
   const loader = new sdk.DefaultResourceLoader({ cwd: scratch, agentDir, settingsManager, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true });
   await loader.reload();
   const sessionManager = sdk.SessionManager.inMemory(scratch);
   const { session } = await sdk.createAgentSession({ cwd: scratch, agentDir, settingsManager, resourceLoader: loader, sessionManager, model: ctx.model });
-  const webNames = ["web_search", "source_check", "fetch_content", "get_search_content"];
   const errors = [];
   const assertVisible = () => {
     for (const name of webNames) {
@@ -442,7 +459,11 @@ await check("real Pi sessions expose all four tools immediately and on older bra
       assert(declared.description.length > 0, `${name} must have a model-visible description`);
       assert.equal(declared.parameters.type, "object");
     }
-    assert(!session.getAllTools().some(tool => tool.name === "web_enable"));
+    for (const name of ["web_enable", ...retiredNames]) {
+      assert(!session.getAllTools().some(tool => tool.name === name));
+      assert(!session.getActiveToolNames().includes(name));
+      assert(!session.getCallableToolNames().includes(name));
+    }
     assert.deepEqual(errors, []);
   };
   try {
@@ -452,7 +473,11 @@ await check("real Pi sessions expose all four tools immediately and on older bra
     await session.bindExtensions({ onError: error => errors.push(error) });
     assertVisible();
     const read = session.agent.state.tools.find(tool => tool.name === "read");
-    const oldBranch = sessionManager.appendMessage({ role: "system", content: "Legacy branch", timestamp: Date.now(), toolsAdded: [{ name: read.name, description: read.description, parameters: read.parameters }] });
+    const oldBranch = sessionManager.appendMessage({
+      role: "system", content: "Legacy branch", timestamp: Date.now(),
+      toolsAdded: [read, ...retiredNames.map(name => ({ name, description: "Historical test tool", parameters: read.parameters }))]
+        .map(({ name, description, parameters }) => ({ name, description, parameters })),
+    });
     sessionManager.appendMessage({ role: "user", content: "Later branch", timestamp: Date.now() });
     await session.navigateTree(oldBranch);
     assertVisible();

@@ -309,6 +309,31 @@ test('resuming a failed child gets recovery guidance and returns only the new re
   assert.match(text(h.notifications()[1].content), /<task_result>[\s\S]*RESUME_RESULT/);
 });
 
+test('steer_subagent delivers a message to a running child', { timeout: 15000 }, async t => {
+  let release;
+  const firstResponse = new Promise(resolve => { release = resolve; });
+  const h = await setup(t, async (number, _context, scratch) => {
+    if (number === 1) {
+      await firstResponse;
+      return { content: [{ type: 'toolCall', id: 'read-fixture', name: 'read',
+        arguments: { path: path.join(scratch, 'fixture.txt') } }] };
+    }
+    return { content: [{ type: 'text', text: 'STEERING_RECEIVED' }] };
+  });
+  fs.writeFileSync(path.join(h.scratch, 'fixture.txt'), 'Fixture for the running child.');
+  const message = 'Use the additional fixture instruction.';
+  const id = await h.spawn();
+  try {
+    await until(() => h.calls.length === 1);
+    const result = await h.execute('steer_subagent', { agent_id: id, message });
+    assert.match(text(result.content), /Steering message sent/);
+  } finally {
+    release();
+  }
+  assert.equal((await h.settled(id)).result, 'STEERING_RECEIVED');
+  assert(h.calls[1].messages.some(entry => entry.role === 'user' && text(entry.content).includes(message)));
+});
+
 async function withCleanupTimer(t, setupFixture) {
   let cleanup;
   const setInterval = globalThis.setInterval;

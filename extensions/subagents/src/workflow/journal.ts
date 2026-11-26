@@ -39,13 +39,9 @@
  * cached calls answer in journal order, but it is not guaranteed. That is why
  * the key is checked as well as the position: a run that interleaves
  * differently loses cache hits, it never returns another agent's answer.
- *
- * The file is JSON Lines, appended as each agent settles, so a run that is
- * killed mid-flight still leaves everything it had finished.
  */
 
 import { createHash } from "node:crypto";
-import { appendFileSync, readFileSync } from "node:fs";
 
 /** One settled agent call, as replayed. */
 export interface WorkflowJournalEntry {
@@ -108,57 +104,4 @@ export function journalKey(input: JournalKeyInput): string {
     ...(input.schema !== undefined ? [input.schema] : []),
   ]);
   return createHash("sha256").update(canonical).digest("hex").slice(0, 32);
-}
-
-/**
- * Read a journal file into position order.
- *
- * Never throws: a missing, truncated or hand-mangled journal means "nothing to
- * replay", which costs tokens. Refusing to run would cost the whole run.
- * A partial last line is normal — the file is appended to while agents settle.
- */
-export function readJournal(path: string): WorkflowJournalEntry[] {
-  let raw: string;
-  try {
-    raw = readFileSync(path, "utf-8");
-  } catch {
-    return [];
-  }
-
-  const entries: WorkflowJournalEntry[] = [];
-  for (const line of raw.split("\n")) {
-    if (line.trim() === "") continue;
-    try {
-      const parsed = JSON.parse(line) as unknown;
-      if (!isEntry(parsed)) continue;
-      entries.push(parsed);
-    } catch {
-      // A half-written final line, or someone editing the file. Skipping it
-      // keeps what came before, and a shorter prefix is still a useful one.
-    }
-  }
-  entries.sort((a, b) => a.index - b.index);
-  return entries;
-}
-
-/** Append one settled call. Failure to write is not failure to run. */
-export function appendJournal(path: string, entry: WorkflowJournalEntry): void {
-  try {
-    appendFileSync(path, `${JSON.stringify(entry)}\n`, "utf-8");
-  } catch {
-    // A journal that cannot be written costs a future resume, nothing more.
-  }
-}
-
-function isEntry(value: unknown): value is WorkflowJournalEntry {
-  if (typeof value !== "object" || value === null) return false;
-  const entry = value as Record<string, unknown>;
-  return (
-    Number.isInteger(entry.index) &&
-    (entry.index as number) >= 0 &&
-    typeof entry.key === "string" &&
-    typeof entry.ok === "boolean" &&
-    (entry.text === undefined || typeof entry.text === "string") &&
-    (entry.resumed === undefined || entry.resumed === true)
-  );
 }

@@ -1,6 +1,6 @@
 {
   "name": "pi-web-access",
-  "version": "0.35.0-local.4",
+  "version": "0.35.0-local.5",
   "description": "Local Pi web search and content extraction. Supports OpenAI, Parallel MCP, Firecrawl, SearXNG, DuckDuckGo, Gemini API/ADC, Kimi, Exa, AnySearch, xAI, Baizhi and Z.ai.",
   "type": "module",
   "scripts": {

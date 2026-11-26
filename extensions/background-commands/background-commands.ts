@@ -214,7 +214,7 @@ export default function (pi: ExtensionAPI) {
         { deliverAs: "steer", triggerTurn: true });
     } catch (error) {
       const ids = completed.map((job) => job.id).join(", ");
-      const message = `Could not deliver background results ${ids}: ${String(error)}. Use bg_status to inspect them.`;
+      const message = `Could not deliver background results ${ids}: ${String(error)}. Use bg_status with each job ID to inspect its output.`;
       if (widgetUi) widgetUi.notify(message, "error");
       else console.error(message);
     }
@@ -374,8 +374,7 @@ export default function (pi: ExtensionAPI) {
     ].join("\n");
   }
 
-  function status(id?: string, maxChars = DEFAULT_VIEW_CHARS): string {
-    if (!id) return jobs.size ? [...jobs.values()].map(description).join("\n\n") : "No background jobs";
+  function status(id: string, maxChars?: number): string {
     const job = jobs.get(id);
     if (!job) throw new Error(`Unknown background job: ${id}`);
     return statusForJob(job, maxChars);
@@ -388,7 +387,7 @@ export default function (pi: ExtensionAPI) {
     label: "Background command",
     description: "Start a background command in the current directory. Returns a job ID; completion automatically delivers exit status and output.",
     promptGuidelines: [
-      "Use bg_run for independent work or persistent processes; use bash if the next step needs the result. Completion is automatic; avoid polling.",
+      "Use bg_run for independent work or persistent processes; use bash if the next step needs the result. Completion is automatic. If waiting, report pending work and end the turn; do not poll or claim completion.",
     ],
     parameters: Type.Object({
       command: Type.String({ description: "Shell command to start in the current working directory" }),
@@ -405,18 +404,39 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerTool({
+    name: "bg_list",
+    label: "List background jobs",
+    description: "List running background jobs IDs, commands, and elapsed time.",
+    parameters: Type.Object({}),
+    async execute() {
+      const active = activeJobs();
+      if (!active.length) return result("No running background jobs");
+      const now = Date.now();
+      return result(active.map((job) => {
+        const seconds = Math.floor(Math.max(0, now - job.startedAt) / 1000);
+        const stopping = job.state === "stopping" ? " (stopping)" : "";
+        return `${job.id} ${seconds}s${stopping}\ncommand: ${job.command}`;
+      }).join("\n\n"));
+    },
+    renderCall(_args, theme) {
+      return new Text(theme.fg("toolTitle", "bg_list"), 0, 0);
+    },
+  });
+
+  pi.registerTool({
     name: "bg_status",
     label: "Background status",
-    description: "Read a job status and bounded output tail, or omit id to list jobs. Completion is automatic; query interim status only when useful.",
+    description: "Read the status and recent output of one background job. Completion is automatic; query interim status only when useful.",
     parameters: Type.Object({
-      id: Type.Optional(Type.String({ description: "Job ID returned by bg_run; omit to list all tracked jobs" })),
+      id: Type.String({ minLength: 1, description: "Job ID returned by bg_run or listed by bg_list" }),
       maxChars: Type.Optional(Type.Integer({ minimum: 1, maximum: 8192, description: "Maximum recent output characters to show for one job (default 4000)" })),
     }),
     async execute(_id, params) { return result(status(params.id, params.maxChars)); },
     renderCall(args, theme) {
       const job = args.id ? jobs.get(args.id) : undefined;
       const command = job ? `\n${theme.fg("dim", "$ ")}${job.command}` : "";
-      return new Text(`${theme.fg("toolTitle", "bg_status")} ${args.id ?? "all jobs"}${command}`, 0, 0);
+      const id = args.id ? ` ${args.id}` : "";
+      return new Text(`${theme.fg("toolTitle", "bg_status")}${id}${command}`, 0, 0);
     },
   });
 
@@ -424,7 +444,7 @@ export default function (pi: ExtensionAPI) {
     name: "bg_kill",
     label: "Stop background command",
     description: "Stop a background process group (SIGTERM, then SIGKILL after 2 seconds if needed). Use bg_status to confirm a stopping job has exited.",
-    parameters: Type.Object({ id: Type.String({ description: "Job ID returned by bg_run or listed by bg_status" }) }),
+    parameters: Type.Object({ id: Type.String({ description: "Job ID returned by bg_run or listed by bg_list" }) }),
     async execute(_id, params) {
       const job = jobs.get(params.id);
       if (!job) throw new Error(`Unknown background job: ${params.id}`);
@@ -448,7 +468,11 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("jobs", {
     description: "List jobs or show output: /jobs [id]",
     handler: async (args, ctx) => {
-      try { ctx.ui.notify(status(args.trim() || undefined), "info"); }
+      try {
+        const id = args.trim();
+        const message = id ? status(id) : [...jobs.values()].map(description).join("\n\n");
+        ctx.ui.notify(message || "No background jobs", "info");
+      }
       catch (error) { ctx.ui.notify(String(error), "error"); }
     },
   });

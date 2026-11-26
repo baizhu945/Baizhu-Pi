@@ -169,14 +169,6 @@ export interface WorkflowCardInput {
   width?: number;
   /** Swap in the ASCII glyph tier for terminals without unicode. */
   ascii?: boolean;
-  /**
-   * Lead with `▸ SubagentWorkflow`.
-   *
-   * True where the card stands alone — the session entry a flag-launched run
-   * writes, which has no tool call above it to say what it is. False as a tool
-   * result, where the call line directly above already does.
-   */
-  showToolTitle?: boolean;
 }
 
 /* ------------------------------------------------------------------------- *
@@ -311,17 +303,12 @@ export function layoutWorkflowCard(input: WorkflowCardInput): WorkflowCardLine[]
   const lines: WorkflowCardLine[] = [];
 
   // ---- Header: `<name>` with the stats flush right ----
-  // The tool name appears only when nothing above the card already carries it.
-  // As a tool result there is a `▸ SubagentWorkflow …` call line directly above,
-  // and repeating it put two near-identical pointer lines back to back.
-  const left: WorkflowCardLine = input.showToolTitle
-    ? [
-        { text: `${glyphs.pointer} `, color: "toolTitle" },
-        { text: "SubagentWorkflow", color: "toolTitle", bold: true },
-        { text: "  " },
-        { text: head.name, color: "muted" },
-      ]
-    : [{ text: "  " }, { text: head.name, color: "toolTitle", bold: true }];
+  const left: WorkflowCardLine = [
+    { text: `${glyphs.pointer} `, color: "toolTitle" },
+    { text: "Workflow", color: "toolTitle", bold: true },
+    { text: "  " },
+    { text: head.name, color: "muted" },
+  ];
   const statsWidth = visibleWidth(head.stats);
   const clampedLeft = clampLine(left, Math.max(0, width - statsWidth - 1));
   const gap = Math.max(1, width - lineWidth(clampedLeft) - statsWidth);
@@ -436,19 +423,12 @@ export function styleWorkflowCardLines(lines: readonly WorkflowCardLine[], theme
   );
 }
 
-/** The card as a component, for a tool result or a session entry renderer. */
+/** The card as a component for the session entry renderer. */
 export function renderWorkflowCard(input: WorkflowCardInput, theme: Theme): Text {
   return new Text(styleWorkflowCardLines(layoutWorkflowCard(input), theme).join("\n"), 0, 0);
 }
 
-/**
- * The card for a session entry, from the JSON a flag-launched run persisted.
- *
- * The same layout the tool result uses, not a second one — the only difference
- * is `showToolTitle`, because a session entry stands alone and nothing above it
- * says what it is. Returns undefined for an entry with no data, which is what
- * pi's renderer contract wants for "nothing to draw".
- */
+/** Render a historical workflow result saved in the session. */
 export function renderWorkflowEntryCard(data: WorkflowEntryData | undefined, theme: Theme): Text | undefined {
   if (!data) return undefined;
   return renderWorkflowCard(
@@ -463,7 +443,6 @@ export function renderWorkflowEntryCard(data: WorkflowEntryData | undefined, the
       meta: data.meta,
       agentCount: data.agentCount,
       totalTokens: data.totalTokens,
-      showToolTitle: true,
     },
     theme,
   );

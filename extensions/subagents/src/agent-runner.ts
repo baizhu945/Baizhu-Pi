@@ -41,12 +41,11 @@ import type { CompiledSchema } from "./workflow/json-schema.js";
  */
 export const SUBAGENT_TOOL_NAMES = {
   AGENT: "Agent",
-  WORKFLOW: "SubagentWorkflow",
   STEER: "steer_subagent",
 } as const;
 
 /** Names of orchestration tools subagents must NOT inherit. */
-const EXCLUDED_TOOL_NAMES: string[] = Object.values(SUBAGENT_TOOL_NAMES);
+const EXCLUDED_TOOL_NAMES: string[] = [...Object.values(SUBAGENT_TOOL_NAMES), "SubagentWorkflow"];
 
 /**
  * Canonical name of an extension for `extensions: [...]` allowlist matching.

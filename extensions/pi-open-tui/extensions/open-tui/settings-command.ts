@@ -236,13 +236,7 @@ function handleSettingChange(
 	return config;
 }
 
-interface SettingsUiHandle {
-	render: (width: number) => string[];
-	invalidate: () => void;
-	handleInput: (data: string) => void;
-}
-
-class SettingsUi implements SettingsUiHandle {
+class SettingsUi implements Component {
 	private tab: Tab = "features";
 	private config: OpenTuiConfig;
 	private selectList: SelectList;
@@ -252,7 +246,7 @@ class SettingsUi implements SettingsUiHandle {
 	private readonly onChange: (config: OpenTuiConfig) => void;
 	private readonly onClose: () => void;
 	private cachedWidth: number | undefined;
-	private cachedLines: string[] | undefined;
+	private cachedLines: ReturnType<Box["render"]> | undefined;
 	private compact = false;
 
 	constructor(
@@ -358,7 +352,7 @@ class SettingsUi implements SettingsUiHandle {
 		this.invalidate();
 	}
 
-	render(width: number): string[] {
+	render(width: number) {
 		const compact = width <= 60;
 		if (compact !== this.compact) {
 			this.compact = compact;

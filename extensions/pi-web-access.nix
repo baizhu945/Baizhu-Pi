@@ -166,7 +166,7 @@ let
 
   piWebAccessLocal = pkgs.stdenvNoCC.mkDerivation {
     pname = "pi-web-access-local";
-    version = "0.35.0-local.4";
+    version = "0.35.0-local.5";
     src = ./pi-web-access;
     nativeBuildInputs = [ pkgs.gnutar pkgs.nodejs pkgs.esbuild ];
     dontConfigure = true;
@@ -195,8 +195,21 @@ let
   };
 in
 {
-  home.file.".pi/agent/extensions/pi-web-access" = {
-    source = piWebAccessLocal;
-    recursive = true;
+  home.file = {
+    ".pi/agent/extensions/pi-web-access" = {
+      source = piWebAccessLocal;
+      recursive = true;
+    };
+
+    ".pi/agent/web-search.json".text = ''
+      {
+        "ssrf": {
+          "allowRanges": ["198.18.0.0/15"]
+        },
+        "fetchRouting": {
+          "allowRemoteHostedProviders": true
+        }
+      }
+    '';
   };
 }

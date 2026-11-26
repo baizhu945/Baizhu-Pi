@@ -70,7 +70,7 @@ await test('background is automatically discovered and registers its tools and c
   assert.equal(result.extensions.length, 1, 'the directory must expose an auto-discoverable entry point');
   const [extension] = result.extensions;
   assert.equal(extension.path, path.join(extensionDir, 'index.ts'));
-  assert.deepEqual([...extension.tools.keys()], ['bg_run', 'bg_status', 'bg_kill']);
+  assert.deepEqual([...extension.tools.keys()], ['bg_run', 'bg_list', 'bg_status', 'bg_kill']);
   assert.deepEqual([...extension.commands.keys()], ['bg', 'jobs', 'kill']);
 });
 await test('background large chunks own only a bounded tail buffer', () => {
