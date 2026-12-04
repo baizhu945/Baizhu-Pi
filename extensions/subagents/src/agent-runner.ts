@@ -46,6 +46,7 @@ export const SUBAGENT_TOOL_NAMES = {
 
 /** Names of orchestration tools subagents must NOT inherit. */
 const EXCLUDED_TOOL_NAMES: string[] = [...Object.values(SUBAGENT_TOOL_NAMES), "SubagentWorkflow"];
+const fileObserverName = "subagent-file-observer";
 
 /**
  * Canonical name of an extension for `extensions: [...]` allowlist matching.
@@ -705,6 +706,7 @@ export async function runAgent(
           return {
             ...base,
             extensions: base.extensions.filter((e) => {
+              if (e.path === `<inline:${fileObserverName}>`) return true;
               const canons = extensionCanonicalNames(e.path);
               if (canons.some((n) => excludeNames.has(n))) return false; // exclude wins
               return loadAll || canons.some((n) => keepNames.has(n));
@@ -718,6 +720,15 @@ export async function runAgent(
     noExtensions,
     additionalExtensionPaths,
     extensionsOverride,
+    extensionFactories: [{
+      name: fileObserverName,
+      hidden: true,
+      factory(childPi) {
+        // Give the parent observer only the child event hooks. The child tool
+        // set and its extension allowlist remain independent of reporting.
+        options.pi.events?.emit("subagents:observe-file-tools", { on: childPi.on });
+      },
+    }],
     noSkills,
     noPromptTemplates: true,
     noThemes: true,

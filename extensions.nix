@@ -32,5 +32,6 @@ in
     ./extensions/session-picker.nix
     ./extensions/background-commands.nix
     ./extensions/permission.nix
+    ./extensions/changed-files.nix
   ];
 }
