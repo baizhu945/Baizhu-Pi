@@ -411,6 +411,9 @@ await test('all projects links children from other folders and reuses the curren
   const nested = sdk.SessionManager.create(childCwd);
   const mainFile = path.join(main.getSessionDir(), 'main.jsonl');
   const childFile = path.join(nested.getSessionDir(), 'child.jsonl');
+  // Pi 1.8+ creates session directories lazily. These fixtures bypass SDK writes.
+  mkdirSync(path.dirname(mainFile), { recursive: true });
+  mkdirSync(path.dirname(childFile), { recursive: true });
   writeFileSync(mainFile, makeLog('main-project', mainCwd, 'Main project'));
   writeFileSync(childFile, makeLog('child-project', childCwd, 'Nested project', mainFile));
   const load = indexedSessionLoader({ sessionManager: main }, new SessionIndex());

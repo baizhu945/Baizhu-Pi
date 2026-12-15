@@ -22,12 +22,13 @@ import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-wor
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { assignHandle, handleBase } from "./mention.js";
 import { describeModel } from "./model-resolver.js";
+import { streamToOutputFile } from "./output-file.js";
 import { observeSessionUsage } from "./session-usage.js";
 import { savedAgent, savedAgentSession } from "./saved-agent.js";
 import type { AgentConfig, AgentInvocation, AgentRecord, AgentTombstone, IsolationMode, MentionResolution, SubagentType, ThinkingLevel } from "./types.js";
 import { addUsage, type LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
-import { cleanupWorktree, createWorktree, isWorktreeIsolationEnabled, pruneWorktrees, } from "./worktree.js";
+import { cleanupWorktree, createWorktree, isWorktreeIsolationEnabled, pruneWorktrees, restoreWorktreeForSteer } from "./worktree.js";
 
 export type OnAgentComplete = (record: AgentRecord) => void;
 export type OnAgentStart = (record: AgentRecord) => void;
@@ -281,6 +282,8 @@ interface SpawnOptions {
 }
 
 interface ResumeOptions {
+  /** A steer that wakes a live session must restore its original worktree cwd. */
+  fromSteer?: ExtensionAPI;
   /**
    * Run the resumed turn detached in the background: return immediately with
    * the record still "running" (or "queued" at the concurrency limit) and
@@ -361,6 +364,8 @@ export class AgentManager {
    * startup failure so a late `awaitStartup` still sees it.
    */
   private startups = new Map<string, Promise<void>>();
+  private finishingRuns = new WeakSet<AgentRecord>();
+  private restoringWorktrees = new WeakMap<AgentRecord, Promise<unknown>>();
 
   /**
    * Evicted agents that can still be reached by name, keyed by handle. Outlives
@@ -405,6 +410,7 @@ export class AgentManager {
     onStart?: OnAgentStart,
     onCompact?: OnAgentCompact,
     onUsage?: OnAgentUsage,
+    private readonly onParentMessage?: (record: AgentRecord, message: string) => void | Promise<void>,
   ) {
     this.onComplete = onComplete;
     this.onStart = onStart;
@@ -780,9 +786,11 @@ export class AgentManager {
     const settle = (guardCallback: boolean) => {
       if (runSettled) return;
       runSettled = true;
+      this.finishingRuns.delete(record);
       this.settleRun(record, guardCallback, pool);
     };
 
+    const deliverMessage = this.onParentMessage;
     const promise = runAgent(ctx, type, prompt, {
       pi,
       agentId: id,
@@ -807,6 +815,7 @@ export class AgentManager {
       worktreeBase: worktreeCwd ? baseCwd : undefined,
       configCwd: record.configCwd,
       signal: record.abortController!.signal,
+      onParentMessage: deliverMessage && (message => deliverMessage(record, message)),
       onToolActivity: (activity) => {
         if (activity.type === "end") record.toolUses++;
         try { options.onToolActivity?.(activity); } catch { /* UI observer */ }
@@ -880,6 +889,7 @@ export class AgentManager {
       },
     })
       .then(async ({ responseText, session, failure, structuredJson, structuredRetried }) => {
+        this.finishingRuns.add(record);
         record.executionSucceeded = !failure && record.status !== "stopped";
         // Don't overwrite status if externally stopped via abort(). A subagent
         // has no turn-count cutoff in this fork: clean runs complete, while
@@ -943,6 +953,7 @@ export class AgentManager {
         return responseText;
       })
       .catch(async (err) => {
+        this.finishingRuns.add(record);
         // Don't overwrite status if externally stopped via abort()
         record.error = err instanceof Error ? err.message : String(err);
         this.abortOwnedChildren(id);
@@ -1143,9 +1154,41 @@ export class AgentManager {
     return { id, record };
   }
 
-  /**
-   * Resume an existing agent session with a new prompt.
-   */
+  /** A stopped run may still be unwinding, and worktree cleanup outlives the model turn. */
+  async waitForSteerTarget(record: AgentRecord): Promise<boolean> {
+    const restoring = this.restoringWorktrees.get(record);
+    if (restoring) {
+      try { await restoring; } catch { await record.promise; }
+    }
+    if (record.status === "stopped" || this.finishingRuns.has(record)) await record.promise;
+    return !this.disposed && this.agents.get(record.id) === record;
+  }
+
+  /** Resume an owned session without adding it to the root agent fleet. */
+  async resumeOwned(record: AgentRecord, message: string, pi: ExtensionAPI): Promise<AgentRecord | undefined> {
+    if (this.agents.get(record.id) !== record || isTopLevelAgent(record) || !record.session) return undefined;
+    const session = record.session;
+    const transcriptAnchor = session.messages.length;
+    return this.resume(record.id, message, undefined, {
+      isBackground: true,
+      fromSteer: pi,
+      onStarted: () => {
+        if (record.outputFile) {
+          record.outputCleanup = streamToOutputFile(session, record.outputFile, record.id, session.sessionManager.getCwd(), transcriptAnchor);
+        }
+      },
+      onAssistantUsage: usage => {
+        for (let id = record.parentAgentId; id !== undefined; ) {
+          const owner = this.agents.get(id);
+          if (!owner) break;
+          addUsage(owner.lifetimeUsage, usage);
+          id = owner.parentAgentId;
+        }
+      },
+    });
+  }
+
+  /** Resume an existing agent session with a new prompt. */
   async resume(
     id: string,
     prompt: string,
@@ -1351,6 +1394,7 @@ export class AgentManager {
     const settle = () => {
       if (runSettled) return;
       runSettled = true;
+      this.finishingRuns.delete(record);
       detachParentSignal?.();
       detachParentSignal = undefined;
       // Final flush of streaming output file
@@ -1368,22 +1412,35 @@ export class AgentManager {
       this.drainQueue();
     };
 
-    const promise = resumeAgent(session, prompt, {
-      onToolActivity: (activity) => {
-        if (activity.type === "end") record.toolUses++;
-        try { options.onToolActivity?.(activity); } catch { /* UI observer */ }
-      },
-      onAssistantUsage: (usage) => {
-        addUsage(record.lifetimeUsage, usage);
-        try { options.onAssistantUsage?.(usage); } catch { /* UI observer */ }
-      },
-      onCompaction: (info) => {
-        record.compactionCount++;
-        try { this.onCompact?.(record, info); } catch { /* compaction observer */ }
-        try { options.onCompaction?.(info); } catch { /* UI observer */ }
-      },
-      signal: abortController.signal,
-    })
+    const run = () => {
+      const execution = resumeAgent(session, prompt, {
+        onToolActivity: (activity) => {
+          if (activity.type === "end") record.toolUses++;
+          try { options.onToolActivity?.(activity); } catch { /* UI observer */ }
+        },
+        onAssistantUsage: (usage) => {
+          addUsage(record.lifetimeUsage, usage);
+          try { options.onAssistantUsage?.(usage); } catch { /* UI observer */ }
+        },
+        onCompaction: (info) => {
+          record.compactionCount++;
+          try { this.onCompact?.(record, info); } catch { /* compaction observer */ }
+          try { options.onCompaction?.(info); } catch { /* UI observer */ }
+        },
+        signal: abortController.signal,
+      });
+      // A queued worktree resume may still be rebuilding its checkout. Flush
+      // only once this prompt has actually been submitted to the Pi session.
+      if (!abortController.signal.aborted) {
+        for (const message of record.pendingSteers ?? []) session.steer(message).catch(() => {});
+      }
+      record.pendingSteers = undefined;
+      return execution;
+    };
+    const execution = options.fromSteer && record.worktree && record.worktreeBase
+      ? this.resumeInWorktree(record, options.fromSteer, run)
+      : run();
+    const promise = execution
       .then(({ text, failure }) => {
         // Don't overwrite status if externally stopped via abort().
         if (record.status !== "stopped") {
@@ -1398,6 +1455,7 @@ export class AgentManager {
         return text;
       })
       .catch((err) => {
+        record.pendingSteers = undefined;
         if (record.status !== "stopped") {
           record.status = "error";
           record.error = err instanceof Error ? err.message : String(err);
@@ -1407,19 +1465,36 @@ export class AgentManager {
         return "";
       });
 
-    // A resume can be queued after its session already exists. Steers received
-    // while it waited were held by `steer()` and must be injected only after
-    // the prompt has been submitted, when AgentSession can accept them.
-    if (record.pendingSteers?.length) {
-      for (const msg of record.pendingSteers) session.steer(msg).catch(() => {});
-      record.pendingSteers = undefined;
-    }
-
     record.promise = promise;
     // Queue draining awaits this promise; immediate callers intentionally ignore
     // it because the resume is detached, but the returned value keeps the pool
     // slot charged until the run's settle path has released it.
     return promise.then(() => undefined);
+  }
+
+  private async resumeInWorktree(
+    record: AgentRecord, pi: ExtensionAPI, run: () => ReturnType<typeof resumeAgent>,
+  ): ReturnType<typeof resumeAgent> {
+    const tree = record.worktree!;
+    const ref = record.worktreeResult?.branch ? `refs/heads/${record.worktreeResult.branch}` : tree.baseSha;
+    const restoring = restoreWorktreeForSteer(pi, record.worktreeBase!, tree, ref);
+    this.restoringWorktrees.set(record, restoring);
+    try {
+      const cleanup = await restoring;
+      let result;
+      try {
+        result = await run();
+      } finally {
+        this.finishingRuns.add(record);
+        record.worktreeResult = await cleanup(record.description);
+      }
+      const outcome = record.worktreeResult;
+      if (outcome.error) throw new Error(`Worktree cleanup failed: ${outcome.error}. Work preserved at ${outcome.path}.`);
+      if (outcome.branch) result.text += `\n\nChanges saved to branch \`${outcome.branch}\`.`;
+      return result;
+    } finally {
+      this.restoringWorktrees.delete(record);
+    }
   }
 
   /**

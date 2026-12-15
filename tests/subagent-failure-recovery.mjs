@@ -16,6 +16,7 @@ const require = createRequire(path.join(sdkDir, 'package.json'));
 const dependencies = createRequire(path.join(process.env.PI_SUBAGENTS_TEST_DEPS ?? path.join(process.env.HOME, '.pi/agent/extensions/pi-subagents'), 'index.ts'));
 const sdk = await import(pathToFileURL(path.join(sdkDir, 'dist/index.js')));
 const { AssistantMessageEventStream } = await import(pathToFileURL(path.join(sdkDir, 'node_modules/@earendil-works/pi-ai/dist/utils/event-stream.js')));
+const { getCurrentTools } = await import(pathToFileURL(path.join(sdkDir, 'node_modules/@earendil-works/pi-ai/dist/utils/transcript.js')));
 const { createJiti } = await import(pathToFileURL(require.resolve('jiti')));
 const jiti = createJiti(import.meta.url, { fsCache: false, moduleCache: false, alias: {
   '@earendil-works/pi-coding-agent': path.join(sdkDir, 'dist/index.js'),
@@ -129,6 +130,87 @@ async function setup(t, produce, retry = { enabled: true, maxRetries: 2, baseDel
   return { session, api, ctx: () => ctx, calls, models, events, notifications, execute, manager, spawn, settled, scratch,
     agentDir, settingsManager, loader, reopenParent, setCleanupSession: value => { cleanupSession = value; } };
 }
+
+test('a child asks, receives a steering reply, reports and continues in the same run', { timeout: 20000 }, async t => {
+  const question = 'QUESTION_MARKER Which input should I use?';
+  const reply = 'PARENT_REPLY_MARKER Use the second input.';
+  const report = Array.from({ length: 18 }, (_, i) => `REPORT_LINE_${i} result`).join('\n');
+  const call = (id, name, args) => [{ type: 'toolCall', id, name, arguments: args }];
+  const toolsFor = context => context.tools ?? getCurrentTools(context.messages);
+  const transcript = context => context.messages.map(m => text(m.content)).join('\n');
+  const notices = session => session.messages.filter(m => m.role === 'custom' && m.customType === 'subagent-message');
+  const spawnedId = () => h.session.messages.find(m => m.role === 'toolResult' && m.toolCallId === 'spawn')?.details?.agentId;
+  const h = await setup(t, async (n, context) => {
+    const tool = toolsFor(context).find(tool => tool.name === 'send_to_parent');
+    assert.deepEqual(Object.keys(tool.parameters.properties), ['message']);
+    assert.deepEqual(tool.parameters.required, ['message']);
+    if (n === 1) return { content: call('ask', 'send_to_parent', { message: question }) };
+    if (n === 2) {
+      // Keep the child running while the parent takes its own model/tool turn.
+      await until(() => h.session.messages.some(m => m.role === 'toolResult' && m.toolCallId === 'answer'));
+      await until(() => !h.session.isStreaming);
+      return { content: call('report', 'send_to_parent', { message: report }) };
+    }
+    assert(transcript(context).includes(reply));
+    // A plain status update must also reach the idle model before completion.
+    await until(() => parentCalls.some(context => transcript(context).includes(report)));
+    assert.equal(h.manager().getRecord(spawnedId()).status, 'running');
+    return { content: [{ type: 'text', text: 'FINISHED_AFTER_COMMUNICATING' }] };
+  }, { enabled: false }, { persist: true });
+  let dispatched = false, answered = false;
+  const parentCalls = [];
+  h.session.agent.streamFunction = (model, context) => {
+    parentCalls.push(context);
+    const stream = new AssistantMessageEventStream();
+    let content = [{ type: 'text', text: 'Acknowledged.' }];
+    if (!dispatched) {
+      dispatched = true;
+      content = call('spawn', 'Agent', { subagent_type: 'recovery-fixture', name: 'fixture-helper',
+        description: 'Communication fixture', prompt: 'Check the inputs.' });
+    } else if (!answered && transcript(context).includes(question)) {
+      answered = true;
+      content = call('answer', 'steer_subagent', { agent_id: notices(h.session)[0].details.id, message: reply });
+    }
+    queueMicrotask(() => respond(stream, model, content));
+    return stream;
+  };
+  await h.session.prompt('Delegate the fixture.');
+  await until(spawnedId);
+  const id = spawnedId();
+  const record = await h.settled(id);
+  assert.equal(record.result, 'FINISHED_AFTER_COMMUNICATING', record.error);
+  assert.equal(h.calls.length, 3);
+  assert.equal(record.session.messages.filter(m => m.role === 'toolResult' && !m.isError && m.toolName === 'send_to_parent').length, 2);
+  assert(parentCalls.every(context => !toolsFor(context).some(tool => tool.name === 'send_to_parent')));
+  assert(!h.session.getAllTools().some(tool => tool.name === 'send_to_parent'));
+  await until(() => !h.session.isStreaming);
+  const headers = [];
+  for (const body of [question, report]) {
+    const message = parentCalls.at(-1).messages.map(m => text(m.content)).find(content => content.includes(body));
+    assert(message, 'The complete child message reaches the main model');
+    const header = message.slice(0, message.indexOf(body));
+    assert.match(header, /^Message from subagent /);
+    headers.push(header);
+    for (const field of ['@fixture-helper', 'recovery-fixture', 'Communication fixture', id]) {
+      assert(header.includes(field), `Missing sender identity or task in ${header}`);
+    }
+    assert.match(header, /\b(?:if|when|as needed)\b/i, 'Replying is optional');
+    assert.match(header, /\bsteer_subagent\b/);
+    assert.match(header, /\bagent_id\b/);
+  }
+  assert.equal(headers[0], headers[1]);
+  const verifyNotices = session => {
+    const messages = notices(session);
+    assert.equal(messages.length, 2);
+    for (const [index, message] of messages.entries()) {
+      assert.deepEqual(message.details, { id, description: 'Communication fixture' });
+      assert.equal(message.display, true);
+      assert(text(message.content).includes(index === 0 ? question : report));
+    }
+  };
+  verifyNotices(h.session);
+  verifyNotices(await h.reopenParent(h.session.sessionManager.getSessionFile()));
+});
 
 test('already-cancelled spawn never initializes or contacts a provider', { timeout: 15000 }, async t => {
   const h = await setup(t, () => { throw new Error('Unexpected provider request'); });
@@ -334,6 +416,37 @@ test('steer_subagent delivers a message to a running child', { timeout: 15000 },
   assert(h.calls[1].messages.some(entry => entry.role === 'user' && text(entry.content).includes(message)));
 });
 
+test('concurrent steers continue a completed in-memory child once and deliver both messages', { timeout: 15000 }, async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const h = await setup(t, async n => {
+    if (n === 1) return { content: [{ type: 'text', text: 'ORIGINAL_ANSWER' }] };
+    if (n === 2) {
+      await gate;
+      return { content: [{ type: 'toolCall', id: 'read-on-resume', name: 'read', arguments: { path: 'fixture.txt' } }] };
+    }
+    return { content: [{ type: 'text', text: 'ANSWER_AFTER_BOTH_MESSAGES' }] };
+  }, { enabled: false });
+  fs.writeFileSync(path.join(h.scratch, 'fixture.txt'), 'Read during the resumed turn.');
+  const id = await h.spawn({ name: 'fixture-helper', prompt: 'ORIGINAL_REQUEST' });
+  const original = await h.settled(id);
+  const originalSession = original.session;
+  const followups = ['Check the additional input.', 'Also check the second input.'];
+  try {
+    const results = await Promise.all(followups.map((message, i) => h.execute('steer_subagent', {
+      agent_id: i === 0 ? 'fixture-helper' : id, message,
+    }, `follow-up-${i}`)));
+    for (const result of results) assert(text(result.content).includes(id), text(result.content));
+    assert.equal(h.manager().getRecord(id).status, 'running', 'Follow-up returns while the child is still working');
+  } finally { release(); }
+  await until(() => h.notifications().some(m => text(m.content).includes('ANSWER_AFTER_BOTH_MESSAGES')));
+  assert.equal(h.manager().getRecord(id).session, originalSession);
+  assert.deepEqual(h.notifications().map(m => m.details.id), [id, id]);
+  const history = h.calls.at(-1).messages;
+  assert(history.some(m => m.role === 'assistant' && text(m.content) === 'ORIGINAL_ANSWER'));
+  assert.deepEqual(history.filter(m => m.role === 'user').map(m => text(m.content)), ['ORIGINAL_REQUEST', ...followups]);
+});
+
 async function withCleanupTimer(t, setupFixture) {
   let cleanup;
   const setInterval = globalThis.setInterval;
@@ -353,6 +466,75 @@ async function withCleanupTimer(t, setupFixture) {
     interval.mock.restore();
   }
 }
+
+for (const holdFollowup of [true, false]) {
+  test(`steer before completion delivery preserves both results with a ${holdFollowup ? 'held' : 'fast'} follow-up`, { timeout: 15000 }, async t => {
+    const first = 'ORIGINAL_COMPLETION', second = 'FOLLOWUP_COMPLETION';
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const h = await setup(t, async n => {
+      if (n === 2 && holdFollowup) await gate;
+      return { content: [{ type: 'text', text: n === 1 ? first : second }] };
+    }, { enabled: false });
+    const id = await h.spawn();
+    await h.manager().waitForAll();
+    assert.equal(h.manager().getRecord(id).result, first);
+    assert.equal(h.notifications().length, 0, 'Steer while the first completion is still awaiting delivery');
+    try {
+      await h.execute('steer_subagent', { agent_id: id, message: 'Continue immediately.' });
+      if (holdFollowup) {
+        await until(() => h.notifications().length > 0);
+        assert.match(text(h.notifications()[0].content), /<task_result>\s*ORIGINAL_COMPLETION\s*<\/task_result>/);
+      }
+    } finally { release(); }
+    await h.manager().waitForAll();
+    await until(() => h.notifications().some(m => text(m.content).includes(second)));
+    const results = h.notifications().flatMap(m => Array.from(text(m.content).matchAll(/<task_result>([\s\S]*?)<\/task_result>/g), match => match[1].trim()));
+    assert.deepEqual(results, [first, second]);
+    const rows = h.notifications().flatMap(m => [m.details, ...(m.details.others ?? [])]);
+    assert.deepEqual(rows.map(row => [row.id, row.status]), [[id, 'completed'], [id, 'completed']]);
+  });
+}
+
+test('steer_subagent rejects an evicted child without saved history', { timeout: 15000 }, async t => {
+  const h = await withCleanupTimer(t, () => setup(t, () => ({ content: [{ type: 'text', text: 'EPHEMERAL_ANSWER' }] })));
+  const id = await h.spawn();
+  await h.settled(id);
+  h.evict(id);
+  const denied = await h.execute('steer_subagent', { agent_id: id, message: 'Do not start over.' });
+  assert.match(text(denied.content), /not found|no saved|no .*history|cannot|unavailable/i);
+  assert.equal(h.manager().getRecord(id), undefined);
+  assert.equal(h.calls.length, 1);
+});
+
+test('steer_subagent reopens the same saved child after eviction and parent restart', { timeout: 15000 }, async t => {
+  const h = await withCleanupTimer(t, () => setup(t, n => ({
+    content: [{ type: 'text', text: `SAVED_STEER_ANSWER_${n}` }],
+  }), { enabled: false }, { persist: true }));
+  const id = await h.spawn({ name: 'saved-helper', model: 'alternate' });
+  const original = await h.settled(id);
+  const file = original.sessionFile;
+  const sessionId = original.session.sessionManager.getSessionId();
+  const parentFile = h.session.sessionManager.getSessionFile();
+  h.evict(id);
+  let parent = h.session;
+  for (const n of [2, 3]) {
+    if (n === 3) parent = await h.reopenParent(parentFile);
+    assert.equal(h.manager().getRecord(id), undefined);
+    const message = `Continue with saved step ${n}.`;
+    const result = await h.execute('steer_subagent', { agent_id: n === 2 ? 'saved-helper' : id, message });
+    assert(text(result.content).includes(id), text(result.content));
+    await until(() => h.notifications(parent).some(m => text(m.content).includes(`SAVED_STEER_ANSWER_${n}`)));
+    const record = h.manager().getRecord(id);
+    assert.equal(record.sessionFile, file);
+    assert.equal(record.session.sessionManager.getSessionId(), sessionId);
+    assert.equal(h.models.at(-1), 'alternate');
+    assert.equal(h.notifications(parent).at(-1).details.id, id);
+    const history = h.calls.at(-1).messages;
+    assert(history.some(m => m.role === 'assistant' && text(m.content) === `SAVED_STEER_ANSWER_${n - 1}`));
+    assert.equal(text(history.findLast(m => m.role === 'user').content), message);
+  }
+});
 
 test('Agent.resume continues the same saved child after the cleanup timer evicts it', { timeout: 15000 }, async t => {
   const h = await withCleanupTimer(t, () =>
@@ -462,7 +644,7 @@ test('a saved worktree child resumes from its previous branch in a new checkout'
   const h = await withCleanupTimer(t, () => setup(t, (n, context) => {
     if (n === 1) return { content: [{ type: 'toolCall', id: 'worktree-write', name: 'write',
       arguments: { path: 'worktree-result.txt', content: 'saved worktree result' } }] };
-    if (n === 3) return { content: [{ type: 'toolCall', id: 'worktree-read', name: 'read',
+    if (n === 3 || n === 5) return { content: [{ type: 'toolCall', id: `worktree-read-${n}`, name: 'read',
       arguments: { path: 'worktree-result.txt' } }] };
     return { content: [{ type: 'text', text: n === 2 ? 'WORKTREE_FIRST_RESULT'
       : text(context.messages.findLast(message => message.role === 'toolResult').content) }] };
@@ -487,6 +669,17 @@ test('a saved worktree child resumes from its previous branch in a new checkout'
   assert.notEqual(resumed.worktree.path, first.worktree.path);
   assert(!fs.existsSync(path.join(h.scratch, 'worktree-result.txt')));
   assert(!fs.existsSync(resumed.worktree.path));
+  const sessionId = resumed.session.sessionManager.getSessionId();
+  const steer = await h.execute('steer_subagent', { agent_id: id, message: 'Read the saved file again.' });
+  assert(text(steer.content).includes(id), text(steer.content));
+  await until(() => h.notifications().length === 3);
+  const steered = h.manager().getRecord(id);
+  assert.equal(steered.session.sessionManager.getSessionId(), sessionId);
+  assert.equal(steered.sessionFile, first.sessionFile);
+  assert.equal(steered.status, 'completed', steered.error);
+  assert.equal(steered.result, 'saved worktree result');
+  assert(!fs.existsSync(path.join(h.scratch, 'worktree-result.txt')));
+  assert(!fs.existsSync(steered.worktree.path));
 });
 
 for (const legacy of [false, true]) {
@@ -523,6 +716,13 @@ for (const legacy of [false, true]) {
     const completion = h.session.sessionManager.getBranch().find(e => e.customType === 'subagents:record');
     other.appendCustomEntry('subagents:record', legacy ? { ...completion.data, resume: undefined } : completion.data);
     const params = { resume: id, subagent_type: 'recovery-fixture', description: 'Resume fixture', prompt: 'Continue after restart.' };
+    await h.reopenParent(other.getSessionFile());
+    const foreignSteer = await h.execute('steer_subagent', { agent_id: id, message: 'Continue in the wrong parent.' });
+    await h.manager().waitForAll();
+    const rejected = h.manager().getRecord(id);
+    assert.match(rejected?.error ?? text(foreignSteer.content), /does not belong|not found|no saved|cannot find|could not find/i);
+    assert(!rejected?.session);
+    assert.equal(h.calls.length, 1);
     await h.reopenParent(other.getSessionFile());
     const denied = await h.execute('Agent', params);
     if (denied.details?.agentId) {

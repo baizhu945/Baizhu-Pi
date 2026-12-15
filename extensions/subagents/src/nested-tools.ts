@@ -81,6 +81,8 @@ export interface NestedAgentManager {
   /** Resolves once the spawned agent is running; rejects on a startup failure. */
   awaitStartup(id: string): Promise<void>;
   getRecord(id: string): AgentRecord | undefined;
+  waitForSteerTarget(record: AgentRecord): Promise<boolean>;
+  resumeOwned(record: AgentRecord, message: string, pi: ExtensionAPI): Promise<AgentRecord | undefined>;
 }
 
 export interface NestedToolContext {
@@ -311,22 +313,27 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
     }),
     execute: async (_toolCallId, params) => {
       const record = context.manager.getRecord(params.agent_id);
-      if (!ownsRecord(record, context.parentAgentId) || record.status !== "running") {
+      if (!ownsRecord(record, context.parentAgentId) || !await context.manager.waitForSteerTarget(record)) {
         return textResult(`Running nested agent not found or not owned by this parent: "${params.agent_id}".`, true);
       }
-      // Session not ready yet — queue the steer. The manager flushes pending
-      // steers when the session is created (same contract as the top-level tool).
-      if (!record.session) {
+      if (record.status === "queued" || (record.status === "running" && !record.session)) {
         if (!record.pendingSteers) record.pendingSteers = [];
         record.pendingSteers.push(params.message);
         return textResult(`Steering message queued for nested agent ${params.agent_id}.`);
       }
       try {
-        await record.session.steer(params.message);
+        // A nested completion can independently wake its owner's Pi session.
+        if (record.session && (record.status === "running" || record.session.isStreaming)) {
+          await record.session.steer(params.message);
+          return textResult(`Steering message sent to nested agent ${params.agent_id}.`);
+        }
+        if (await context.manager.resumeOwned(record, params.message, context.pi)) {
+          return textResult(`Nested agent ${params.agent_id} resumed in background with your message.`);
+        }
+        return textResult(`Nested agent ${params.agent_id} has no resumable session.`, true);
       } catch (err) {
         return textResult(`Failed to steer nested agent: ${err instanceof Error ? err.message : String(err)}`, true);
       }
-      return textResult(`Steering message sent to nested agent ${params.agent_id}.`);
     },
   });
 

@@ -24,6 +24,7 @@ import { DEFAULT_AGENTS } from "./default-agents.js";
 import { detectEnv } from "./env.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
+import { createParentMessageTool, PARENT_MESSAGE_TOOL_NAME } from "./parent-message-tool.js";
 import { buildAgentPrompt, type PromptExtras } from "./prompts.js";
 import { type ModelRegistry, resolveModel } from "./model-resolver.js";
 import { openSavedAgentSession, resolveConfiguredSessionDir } from "./saved-agent.js";
@@ -240,10 +241,8 @@ export function installExtensionToolScope(
     /**
      * Injected `customTools` to keep active regardless of the built-in list.
      *
-     * Two kinds arrive here and they are blocked for different reasons: opt-in
-     * nested-delegation tools share EXCLUDED_TOOL_NAMES' names, and
-     * StructuredOutput is simply not a built-in, so neither survives a `keep`
-     * seeded from `toolNames`.
+     * Opt-in nested-delegation tools share EXCLUDED_TOOL_NAMES' names.
+     * Child communication and structured output tools are also injected.
      */
     readmitToolNames: Set<string>;
   },
@@ -402,6 +401,8 @@ export interface RunOptions {
   configCwd?: string;
   /** Called on tool start/end with activity info. */
   onToolActivity?: (activity: ToolActivity) => void;
+  /** Deliver an interim child message to its owning main session. */
+  onParentMessage?: (message: string) => void | Promise<void>;
   /** Called on streaming text deltas from the assistant response. */
   onTextDelta?: (delta: string, fullText: string) => void;
   onSessionCreated?: (session: AgentSession) => void;
@@ -581,6 +582,12 @@ export async function runAgent(
   options.signal?.throwIfAborted();
   const agentConfig = options.agentConfig ?? getAgentConfig(type);
   const config = options.agentConfig ?? getConfig(type);
+  const disallowedSet = agentConfig?.disallowedTools
+    ? new Set(agentConfig.disallowedTools)
+    : undefined;
+  const parentMessageTool = options.onParentMessage && !disallowedSet?.has(PARENT_MESSAGE_TOOL_NAME)
+    ? createParentMessageTool(options.onParentMessage)
+    : undefined;
 
   // Resolve working directory: worktree override > parent cwd
   const effectiveCwd = options.cwd ?? ctx.cwd;
@@ -622,8 +629,7 @@ export async function runAgent(
   // Account for disallowedTools — a tool in the base set but on the denylist is not truly available.
   if (agentConfig?.memory) {
     const existingNames = new Set(toolNames);
-    const denied = agentConfig.disallowedTools ? new Set(agentConfig.disallowedTools) : undefined;
-    const effectivelyHas = (name: string) => existingNames.has(name) && !denied?.has(name);
+    const effectivelyHas = (name: string) => existingNames.has(name) && !disallowedSet?.has(name);
     const hasWriteTools = effectivelyHas("write") || effectivelyHas("edit");
 
     if (hasWriteTools) {
@@ -649,6 +655,9 @@ export async function runAgent(
     const fallback = DEFAULT_AGENTS.get("general-purpose");
     if (!fallback) throw new Error(`No fallback config available for unknown type "${type}"`);
     systemPrompt = buildAgentPrompt({ ...fallback, name: type }, effectiveCwd, env, parentSystemPrompt, extras);
+  }
+  if (parentMessageTool) {
+    systemPrompt += `\n\nUse ${parentMessageTool.name} for questions or interim findings the main agent needs before completion. After sending, continue any work that can proceed independently.`;
   }
 
   // When skills is string[], we've already preloaded them into the prompt.
@@ -737,7 +746,7 @@ export async function runAgent(
     appendSystemPromptOverride: () => [],
   });
   const childLoaderPolicy: ChildSessionPolicy = {
-    allowedTools: [...new Set(toolNames)],
+    allowedTools: [...new Set(parentMessageTool ? [...toolNames, parentMessageTool.name] : toolNames)],
     allowExtensionTools: !noExtensions,
   };
   await runInChildSessionContext(() => loader.reload(), childLoaderPolicy);
@@ -820,10 +829,6 @@ export async function runAgent(
   // Resolve thinking level: explicit option > agent config > undefined (inherit)
   const thinkingLevel = options.resumeFrom ? undefined : options.thinkingLevel ?? agentConfig?.thinking;
 
-  const disallowedSet = agentConfig?.disallowedTools
-    ? new Set(agentConfig.disallowedTools)
-    : undefined;
-
   // Nested delegation tools (opt-in, ownership-scoped). Empty unless the agent
   // set `allowed_subagents` and a nestedRuntime was provided — and never when
   // isolated. Their names collide with EXCLUDED_TOOL_NAMES by design, so the
@@ -858,18 +863,14 @@ export async function runAgent(
     ? [createStructuredOutputTool(options.structuredOutput, structuredCapture)]
     : [];
   const structuredToolNames = new Set(structuredTools.map(tool => tool.name));
-  // Re-admitted together at every gate below. Kept as one set so a new injected
-  // tool cannot be added to some of the three gates and forgotten at the rest.
-  //
-  // `disallowed_tools` is applied HERE rather than at the gates, because the two
-  // kinds answer to it differently: a nested delegation tool is an opt-in the
-  // agent's own frontmatter can take back, while StructuredOutput exists only
-  // because this call asked for a schema — removing it would make the request
-  // unsatisfiable by construction rather than merely restricted.
-  const readmitToolNames = new Set([
-    ...[...nestedToolNames].filter(name => !disallowedSet?.has(name)),
-    ...structuredToolNames,
-  ]);
+  // Re-admit the same injected tools at each gate. StructuredOutput is required
+  // by the caller's schema. All other injected tools respect disallowed_tools.
+  const customTools = [
+    ...nestedTools.filter(tool => !disallowedSet?.has(tool.name)),
+    ...(parentMessageTool ? [parentMessageTool] : []),
+    ...structuredTools,
+  ];
+  const readmitToolNames = new Set(customTools.map(tool => tool.name));
 
   // ─── Tool scoping ───────────────────────────────────────────────────────
   //
@@ -903,18 +904,12 @@ export async function runAgent(
   let sessionTools: string[] | undefined;
   let sessionExcludeTools: string[] | undefined;
   if (noExtensions) {
-    // Strict allowlist: built-ins the agent asked for, plus any opt-in nested
-    // tools (whose names would otherwise be dropped as EXCLUDED_TOOL_NAMES).
+    // Strict allowlist for both requested built-ins and injected child tools.
     sessionTools = [
       ...toolNames.filter(
         (t) => !EXCLUDED_TOOL_NAMES.includes(t) && !disallowedSet?.has(t),
       ),
-      ...[...nestedToolNames].filter((t) => !disallowedSet?.has(t)),
-      // Not filtered through `disallowedSet`, unlike the nested tools above:
-      // the caller asked for a schema, and removing the only tool that can
-      // satisfy it would make the request unsatisfiable by construction rather
-      // than merely restricted.
-      ...structuredToolNames,
+      ...readmitToolNames,
     ];
   } else {
     // Deny the orchestration tools EXCEPT the nested ones this agent opted into —
@@ -937,7 +932,7 @@ export async function runAgent(
   }
 
   const childSessionPolicy: ChildSessionPolicy = {
-    allowedTools: [...new Set([...toolNames, ...nestedToolNames, ...structuredToolNames])],
+    allowedTools: [...new Set([...toolNames, ...readmitToolNames])],
     allowExtensionTools: !noExtensions,
   };
   const settingsManager = SettingsManager.create(configCwd, agentDir);
@@ -982,7 +977,7 @@ export async function runAgent(
     ...(parentModelRuntime !== undefined && { modelRuntime: parentModelRuntime as never }),
     model,
     tools: sessionTools,
-    customTools: [...nestedTools, ...structuredTools],
+    customTools,
     resourceLoader: loader,
   };
   if (sessionExcludeTools) {

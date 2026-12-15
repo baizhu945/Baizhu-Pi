@@ -139,6 +139,20 @@ export class GroupJoinManager {
     return this.agentToGroup.has(agentId);
   }
 
+  /** Release a finished member's result separately when its ID is reused for a new run. */
+  takeCompleted(agentId: string): boolean {
+    const groupId = this.agentToGroup.get(agentId);
+    const group = groupId && this.groups.get(groupId);
+    if (!group || !group.completedRecords.delete(agentId)) return false;
+    group.agentIds.delete(agentId);
+    this.agentToGroup.delete(agentId);
+    if (!group.completedRecords.size) {
+      clearTimeout(group.timeoutHandle);
+      group.timeoutHandle = undefined;
+    }
+    return true;
+  }
+
   dispose(): void {
     for (const group of this.groups.values()) {
       if (group.timeoutHandle) clearTimeout(group.timeoutHandle);

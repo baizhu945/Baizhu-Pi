@@ -30,6 +30,7 @@ import { describeModel, type ModelRegistry, resolveModel } from "./model-resolve
 import { checkModelScope, isScopeModelsEnabled, setScopeModelsEnabled } from "./model-scope.js";
 import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { createOutputFilePath, ensureOutputFile, getOutputTranscriptDefault, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
+import { PARENT_MESSAGE_TOOL_NAME } from "./parent-message-tool.js";
 import { findSavedAgent, resolveConfiguredSessionDir, savedAgent, savedAgentSession } from "./saved-agent.js";
 import { backfillSubagentCost, recordSubagentUsage } from "./session-usage.js";
 import { SubagentScheduler } from "./schedule.js";
@@ -55,6 +56,7 @@ import {
   type UICtx,
 } from "./ui/agent-widget.js";
 import { FleetList, type FleetUICtx } from "./ui/fleet-list.js";
+import { renderParentMessage, SUBAGENT_MESSAGE_TYPE, type SubagentMessageDetails } from "./ui/parent-message.js";
 import { showSchedulesMenu } from "./ui/schedule-menu.js";
 import { selectItem } from "./ui/select-item.js";
 import { wireWidgetCollapse } from "./ui/widget-collapse.js";
@@ -233,22 +235,17 @@ function buildNotificationDetails(record: AgentRecord, resultMaxLen: number, act
  *   its tools (the shipped defaults); `[]` is what `tools: none` and an `ext:`-only
  *   `tools:` parse to, and the runtime really does hand those agents no built-ins.
  *   Rendering both "*" tells the orchestrator a tool-less agent can run `bash`.
- * - empty-with-extensions vs empty-without. Zero built-ins does NOT imply zero
- *   tools: `tools: none` alongside `extensions:` still surfaces every extension
- *   tool (see test/fixtures/.pi/agents/tools-none.md, which expects three). Calling
- *   that "none" understates the agent instead of overstating it — better, but still
- *   wrong, and it would route work away from the only agent able to do it. "none"
- *   is therefore reserved for agents that genuinely can call nothing: `isolated`
- *   agents and those with `extensions: false`.
+ * - An empty built-in list still permits the child communication tool and
+ *   may permit extension tools, depending on the agent's configuration.
  */
 export function formatToolsSuffix(cfg: AgentConfig | undefined): string {
   const tools = cfg?.builtinToolNames;
   if (!tools) return "*";
   if (tools.length === 0) {
-    // `isolated` overrides extensions to false in the runner, so both mean the
-    // agent has no extension tools either — and then it truly has nothing.
-    const noExtensionTools = cfg?.isolated === true || cfg?.extensions === false;
-    return noExtensionTools ? "none" : "no built-ins, extension tools only";
+    const available = [];
+    if (!cfg?.disallowedTools?.includes(PARENT_MESSAGE_TOOL_NAME)) available.push(PARENT_MESSAGE_TOOL_NAME);
+    if (!cfg?.isolated && cfg?.extensions !== false) available.push("extension tools");
+    return available.join(", ") || "none";
   }
   const isFullSet =
     tools.length === BUILTIN_TOOL_NAMES.length
@@ -265,6 +262,7 @@ export default function (pi: ExtensionAPI) {
   let sessionEpoch = 0;
 
   // ---- Register custom notification renderer ----
+  pi.registerMessageRenderer<SubagentMessageDetails>(SUBAGENT_MESSAGE_TYPE, renderParentMessage);
   pi.registerMessageRenderer<NotificationDetails>(
     "subagent-notification",
     (message, { expanded }, theme) => {
@@ -286,10 +284,12 @@ export default function (pi: ExtensionAPI) {
       const groupIsError = all.some(a => a.status === "error" || a.status === "stopped" || a.status === "aborted");
       // Each task envelope already contains its complete result. Match it by
       // ID so expanded rows show their own payload, including old saved batches.
-      const taskPayloads = new Map<string, string>();
+      const taskPayloads = new Map<string, string[]>();
       if (expanded) {
         for (const match of payload.matchAll(/<task\b[^>]*\bid="([^"]+)"[^>]*>[\s\S]*?<\/task>/g)) {
-          taskPayloads.set(match[1], match[0]);
+          const runs = taskPayloads.get(match[1]);
+          if (runs) runs.push(match[0]);
+          else taskPayloads.set(match[1], [match[0]]);
         }
       }
 
@@ -321,7 +321,7 @@ export default function (pi: ExtensionAPI) {
 
         if (expanded) {
           // Preserve the full original content for legacy/unrecognized formats.
-          const lines = (taskPayloads.get(d.id) ?? payload).split("\n");
+          const lines = (taskPayloads.get(d.id)?.shift() ?? payload).split("\n");
           for (const l of lines) line += "\n" + theme.fg("toolOutput", `  ${l}`);
         } else {
           const preview = (isError ? d.error || d.resultPreview : d.resultPreview)?.split("\n")[0]?.slice(0, 80) ?? "";
@@ -415,7 +415,7 @@ export default function (pi: ExtensionAPI) {
     details: NotificationDetails;
     partial?: boolean;
   };
-  const pendingCompletions = new Map<string, () => CompletionNotification | undefined>();
+  const pendingCompletions = new Map<string | symbol, () => CompletionNotification | undefined>();
   let completionWindowTimer: ReturnType<typeof setTimeout> | undefined;
   let parentAgentRunning = false;
   let completionsShuttingDown = false;
@@ -458,7 +458,7 @@ export default function (pi: ExtensionAPI) {
     }, { deliverAs: "steer", triggerTurn: true });
   }
 
-  function queueCompletion(key: string, build: () => CompletionNotification | undefined) {
+  function queueCompletion(key: string | symbol, build: () => CompletionNotification | undefined) {
     if (completionsShuttingDown) return;
     pendingCompletions.set(key, build);
     if (parentAgentRunning || completionWindowTimer !== undefined) return;
@@ -468,13 +468,17 @@ export default function (pi: ExtensionAPI) {
     }, COMPLETION_BATCH_WINDOW_MS);
   }
 
-  function queueCompletionNudge(record: AgentRecord, partial = false) {
-    if (record.resultConsumed) return;
-    queueCompletion(record.id, () => record.resultConsumed ? undefined : {
+  function completionNotice(record: AgentRecord, partial: boolean): CompletionNotification {
+    return {
       content: formatTaskNotification(record, showCost),
       details: buildNotificationDetails(record, 500, agentActivity.get(record.id)),
       partial,
-    });
+    };
+  }
+
+  function queueCompletionNudge(record: AgentRecord, partial = false) {
+    if (record.resultConsumed) return;
+    queueCompletion(record.id, () => record.resultConsumed ? undefined : completionNotice(record, partial));
   }
 
   // Queue an independent completion for the parent's next delivery boundary.
@@ -534,6 +538,9 @@ export default function (pi: ExtensionAPI) {
       usage,
     };
   }
+
+  // Let the root reply to owned children that have contacted this session.
+  const ownedMessageSenders = new WeakSet<AgentRecord>();
 
   // Background completion: route through group join or send individual nudge
   const manager = new AgentManager((record) => {
@@ -635,6 +642,23 @@ export default function (pi: ExtensionAPI) {
     if (ctx && manager.getRecord(record.id) === record) {
       recordSubagentUsage(ctx, sessionId, usage, reportUsage);
     }
+  }, (record, message) => {
+    if (!currentCtx || completionsShuttingDown || manager.getRecord(record.id) !== record || record.status !== "running") {
+      throw new Error("This subagent no longer has an active main session.");
+    }
+    const handle = record.alias ?? record.handle;
+    const sender = handle ? `subagent @${handle}` : "subagent";
+    const header = `Message from ${sender} `
+      + `(type ${JSON.stringify(record.type)}, ID ${record.id}, task ${JSON.stringify(record.description)}). `
+      + `If you need to reply while this subagent is running, use ${SUBAGENT_TOOL_NAMES.STEER} `
+      + `with agent_id="${record.id}" and your reply in message.`;
+    if (!isTopLevelAgent(record)) ownedMessageSenders.add(record);
+    pi.sendMessage<SubagentMessageDetails>({
+      customType: SUBAGENT_MESSAGE_TYPE,
+      content: `${header}\n${message}`,
+      details: { id: record.id, description: record.description },
+      display: true,
+    }, { deliverAs: "steer", triggerTurn: true });
   });
 
   // Expose manager via Symbol.for() global registry for cross-package access.
@@ -1245,6 +1269,20 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  // The next run reuses the record and ID. Freeze a result still waiting for
+  // batch delivery before resume() clears it, even if both runs finish in one turn.
+  function preserveCompletionBeforeSteer(record: AgentRecord): void {
+    const pending = pendingCompletions.get(record.id);
+    const inBatch = currentBatchAgents.some(agent => agent.id === record.id);
+    const held = groupJoin.takeCompleted(record.id);
+    if (!pending && !inBatch && !held) return;
+    if (inBatch) currentBatchAgents = currentBatchAgents.filter(agent => agent.id !== record.id);
+    pendingCompletions.delete(record.id);
+    if (record.resultConsumed) return;
+    const notice = pending?.() ?? completionNotice(record, held);
+    queueCompletion(Symbol(record.id), () => notice);
+  }
+
   async function reopenBackgroundAgent(
     ctx: ExtensionContext,
     entry: AgentTombstone,
@@ -1364,10 +1402,11 @@ export default function (pi: ExtensionAPI) {
     ctx: ExtensionContext,
     existing: AgentRecord,
     prompt: string,
-    opts: { outputTranscript: boolean; toolCallId?: string },
+    opts: { outputTranscript: boolean; toolCallId?: string; fromSteer?: ExtensionAPI },
   ): Promise<AgentRecord | undefined> {
     const epoch = sessionEpoch;
     const id = existing.id;
+    if (opts.fromSteer) preserveCompletionBeforeSteer(existing);
     const joinMode = resolveJoinMode(defaultJoinMode, true);
     // A mention has no tool call ID. Clear the original call's ID on resume.
     existing.toolCallId = opts.toolCallId;
@@ -1403,6 +1442,7 @@ export default function (pi: ExtensionAPI) {
     // background spawns in that same turn keep going.
     const record = await manager.resume(id, prompt, undefined, {
       isBackground: true,
+      fromSteer: opts.fromSteer,
       onToolActivity: bgCallbacks.onToolActivity,
       onAssistantUsage: bgCallbacks.onAssistantUsage,
       // Fires when the run actually starts — immediately, or on queue
@@ -2108,25 +2148,47 @@ Calls start with fresh context unless inherit_context is true. resume continues 
         description: "The steering message to send. This will appear as a user message in the agent's conversation.",
       }),
     }),
-    execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) => {
-      const record = resolveAgentRef(params.agent_id);
-      if (!record || !isTopLevelAgent(record)) {
-        return textResult(`Agent not found: "${params.agent_id}". It may have been cleaned up.`);
-      }
-      if (record.status !== "running" && record.status !== "queued") {
-        return textResult(`Agent "${params.agent_id}" is not running or queued (status: ${record.status}). Cannot steer a settled agent.`);
-      }
-      if (record.status === "queued" || !record.session) {
-        // A queued resume already has a session object, but it is not processing
-        // the new prompt yet. Hold the steer until the queued run starts rather
-        // than calling session.steer() against an idle session.
-        if (!record.pendingSteers) record.pendingSteers = [];
-        record.pendingSteers.push(params.message);
-        pi.events.emit("subagents:steered", { id: record.id, message: params.message });
-        return textResult(`Steering message queued for agent ${record.id}. It will be delivered when the agent starts.`);
-      }
-
+    execute: async (toolCallId, params, _signal, _onUpdate, ctx) => {
+      const ref = params.agent_id;
+      const epoch = sessionEpoch;
       try {
+        let record = manager.getRecord(ref);
+        const named = record ? undefined : manager.resolveMention(ref);
+        if (named?.kind === "live") record = named.record;
+        let saved = named?.kind === "tombstone" ? named.entry : undefined;
+        if (!record && !saved) {
+          saved = await findSavedAgent(ctx, ref, type =>
+            resolveConfiguredSessionDir(getAgentConfig(type)?.sessionDir, ctx.cwd), true);
+          if (epoch !== sessionEpoch) throw new Error("The session changed.");
+          // A concurrent steer may have already reopened the same conversation.
+          if (saved) record = manager.getRecord(saved.id);
+        }
+        if ((!record && !saved) || (record && !isTopLevelAgent(record) && !ownedMessageSenders.has(record))) {
+          return textResult(`Agent not found: "${ref}". It may have been cleaned up.`);
+        }
+        if (record && !await manager.waitForSteerTarget(record)) throw new Error("The agent is no longer available.");
+        if (!record || (record.status !== "queued" && record.status !== "running" && !record.session?.isStreaming)) {
+          if (record?.session) {
+            record = isTopLevelAgent(record)
+              ? await startBackgroundResume(ctx, record, params.message, {
+                outputTranscript: getAgentConfig(record.type)?.outputTranscript ?? getOutputTranscriptDefault(),
+                toolCallId, fromSteer: pi,
+              })
+              : await manager.resumeOwned(record, params.message, pi);
+          } else {
+            if (record?.savedSession) saved = savedAgent(record, record.savedSession);
+            if (!saved) throw new Error(`Agent "${ref}" has no saved conversation to continue.`);
+            record = await reopenBackgroundAgent(ctx, saved, params.message, toolCallId);
+          }
+          if (!record || epoch !== sessionEpoch) throw new Error("The agent is no longer available.");
+          pi.events.emit("subagents:steered", { id: record.id, message: params.message });
+          return textResult(`Agent ${record.id} ${record.status === "queued" ? "queued to resume" : "resumed"} in background with your message.`);
+        }
+        if (record.status === "queued" || !record.session) {
+          (record.pendingSteers ??= []).push(params.message);
+          pi.events.emit("subagents:steered", { id: record.id, message: params.message });
+          return textResult(`Steering message queued for agent ${record.id}. It will be delivered when the agent starts.`);
+        }
         await steerAgent(record.session, params.message);
         pi.events.emit("subagents:steered", { id: record.id, message: params.message });
         const tokens = formatLifetimeTokens(record);

@@ -11,7 +11,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, realpathSync, rmdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -117,6 +117,35 @@ export async function createWorktree(
     // If worktree creation fails, return undefined (agent runs in normal cwd)
     return undefined;
   }
+}
+
+/** Restore the checkout at the cwd captured by a live Pi session's tools. */
+export async function restoreWorktreeForSteer(
+  pi: ExtensionAPI, base: string, tree: WorktreeInfo, startRef: string,
+): Promise<(description: string) => Promise<WorktreeCleanupResult>> {
+  if (!isWorktreeIsolationEnabled()) throw new Error("Worktree isolation is disabled in this project.");
+  const sha = await git(pi, base, ["rev-parse", "--verify", startRef], 5000);
+  // mkdir without recursive is an exclusive claim. Never adopt a path created
+  // by someone else after the first checkout was removed.
+  mkdirSync(tree.path, { mode: 0o700 });
+  const identity = lstatSync(tree.path, { bigint: true });
+  const stillOurs = () => {
+    const current = lstatSync(tree.path, { bigint: true, throwIfNoEntry: false });
+    return current?.dev === identity.dev && current.ino === identity.ino;
+  };
+  try {
+    await git(pi, base, ["worktree", "add", "--detach", tree.path, sha], 30_000);
+  } catch (error) {
+    // Git may already have removed it. Only relinquish our own empty directory.
+    if (stillOurs()) { try { rmdirSync(tree.path); } catch { /* keep partial checkout */ } }
+    throw error;
+  }
+  if (!stillOurs()) throw new Error(`Restored worktree was replaced: ${tree.path}`);
+  tree.baseSha = sha;
+  return description => {
+    if (!stillOurs()) throw new Error(`Worktree changed ownership before cleanup: ${tree.path}`);
+    return cleanupWorktree(pi, base, tree, description);
+  };
 }
 
 /**

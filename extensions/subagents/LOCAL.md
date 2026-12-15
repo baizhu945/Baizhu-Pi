@@ -2,6 +2,20 @@
 
 This source is deployed by `../subagents.nix` as the local pi-subagents fork.
 
+In 0.19.0-local.10, `steer_subagent` delivers a message to an active child
+or uses it to continue that child's conversation in the background. After
+eviction, a top-level child can still be reached if its session was saved.
+
+In 0.19.0-local.9, `send_to_parent` takes a single string parameter, `message`.
+The child can continue working immediately. Each message wakes an idle main
+agent and appears in its conversation under the same `Message` heading.
+The main agent decides from the body whether to reply. The message includes
+the sender's handle (when available), type, task description, ID and
+instructions for replying with `steer_subagent`. Long messages initially
+show five visual lines.
+Use Pi's tool-output expansion shortcut (Ctrl+O by default) to read the rest.
+Agent definitions can opt out through `disallowed_tools: send_to_parent`.
+
 The 0.19.0-local.6 revision removes the model-facing `SubagentWorkflow` tool.
 The 0.19.0-local.7 revision removes the manual workflow flag, menu, and settings.
 Saved workflow result cards from older sessions still render.

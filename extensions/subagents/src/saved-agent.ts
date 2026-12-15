@@ -56,16 +56,25 @@ function fields(value: unknown): Record<string, unknown> {
 /** Read only records on this parent session's active branch. */
 export async function findSavedAgent(
   ctx: ExtensionContext,
-  id: string,
+  ref: string,
   sessionDirForType: (type: string) => string | undefined,
+  matchHandle = false,
 ): Promise<AgentTombstone | undefined> {
   const parentFile = ctx.sessionManager.getSessionFile();
-  if (!parentFile || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{3}$/.test(id)) return undefined;
+  const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{3}$/;
+  const byId = idPattern.test(ref);
+  if (!parentFile || (!byId && !matchHandle)) return undefined;
   const branch = ctx.sessionManager.getBranch();
-  const entry = branch.findLast(e => e.type === "custom" && e.customType === "subagents:record" && fields(e.data).id === id);
+  const wanted = ref.toLowerCase();
+  const entry = branch.findLast(e => {
+    if (e.type !== "custom" || e.customType !== "subagents:record") return false;
+    const { id, handle, alias } = fields(e.data);
+    if (byId) return id === ref;
+    return [handle, alias].some(name => typeof name === "string" && name.toLowerCase() === wanted);
+  });
   if (entry?.type !== "custom") return undefined;
-  const { type, description, completedAt, handle, alias, resume } = fields(entry.data);
-  if (typeof type !== "string" || typeof description !== "string") return undefined;
+  const { id, type, description, completedAt, handle, alias, resume } = fields(entry.data);
+  if (typeof id !== "string" || !idPattern.test(id) || typeof type !== "string" || typeof description !== "string") return undefined;
   const identity = {
     id, type, description,
     completedAt: typeof completedAt === "number" ? completedAt : Date.parse(entry.timestamp),

@@ -6,6 +6,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { stripVTControlCharacters } from 'node:util';
 
 const [packageDir, entryPath, sessionPath, sessionEntryId] = process.argv.slice(2);
 assert(packageDir, 'Expected Pi package directory');
@@ -28,7 +29,7 @@ process.env.PI_CODING_AGENT_DIR = scratch;
 process.env.PI_OFFLINE = '1';
 process.chdir(scratch);
 const extensionFactory = (await jiti.import(entry)).default;
-const { DefaultResourceLoader, SettingsManager, initTheme } = await import(pathToFileURL(path.join(packageDir, 'dist/index.js')));
+const { CustomMessageComponent, DefaultResourceLoader, SettingsManager, initTheme } = await import(pathToFileURL(path.join(packageDir, 'dist/index.js')));
 initTheme('dark', false);
 const loader = new DefaultResourceLoader({ cwd: scratch, agentDir: scratch,
   settingsManager: SettingsManager.inMemory({ packages: [] }), noExtensions: true, extensionFactories: [extensionFactory],
@@ -38,6 +39,62 @@ await loader.reload();
 assert.deepEqual(loader.getExtensions().errors, []);
 const renderer = loader.getExtensions().extensions[0].messageRenderers.get('subagent-notification');
 assert(renderer, 'Notification renderer is registered');
+const parentMessageRenderer = loader.getExtensions().extensions[0].messageRenderers.get('subagent-message');
+assert(parentMessageRenderer, 'Child-to-parent message renderer is registered');
+
+function parentMessageCard(body, olderDetails = {}) {
+  const saved = { role: 'custom', customType: 'subagent-message', display: true, timestamp: 0,
+    details: { id: 'worker-1', description: 'Search files', ...olderDetails }, content: 'Model-only routing header\n' + body };
+  return new CustomMessageComponent(saved, parentMessageRenderer);
+}
+const cardLines = (card, width = 90) => card.render(width).map(line => stripVTControlCharacters(line).trimEnd()).join('\n');
+
+test('main transcript shows short messages in full at its default expansion state', () => {
+  const card = parentMessageCard('Use the first dataset?\nOr the second?');
+  const lines = cardLines(card);
+  assert.match(lines, /▸ Message.*worker-1.*Search files/);
+  assert.match(lines, /Use the first dataset\?[\s\S]*Or the second\?/);
+  assert.doesNotMatch(lines, /Model-only routing header|to expand/);
+  card.setExpanded(true);
+  assert.equal(cardLines(card), lines);
+});
+
+test('main transcript collapses long messages and restores all lines with the normal expansion toggle', () => {
+  const body = Array.from({ length: 22 }, (_, n) => `result line ${String(n).padStart(2, '0')}`).join('\n');
+  const card = parentMessageCard(body);
+  const collapsed = cardLines(card);
+  assert.match(collapsed, /▸ Message.*worker-1/);
+  assert.match(collapsed, /result line 00[\s\S]*result line 04[\s\S]*to expand/);
+  assert.doesNotMatch(collapsed, /result line 05|result line 21/);
+  card.setExpanded(true);
+  const expanded = cardLines(card);
+  for (const line of body.split('\n')) assert(expanded.includes(line));
+  assert.doesNotMatch(expanded, /to expand/);
+  card.setExpanded(false);
+  assert.equal(cardLines(card), collapsed);
+});
+
+test('saved question and report entries render the same way as current messages', () => {
+  const body = 'First line\nSecond line\n'.repeat(5) + 'Final line';
+  const current = parentMessageCard(body);
+  for (const kind of ['question', 'report']) {
+    const saved = parentMessageCard(body, { kind });
+    for (const expanded of [false, true]) {
+      current.setExpanded(expanded);
+      saved.setExpanded(expanded);
+      assert.equal(cardLines(saved), cardLines(current));
+    }
+  }
+});
+
+test('wrapped CJK text folds at narrow widths and fits in full when the terminal widens', () => {
+  const card = parentMessageCard('中'.repeat(130) + ' END');
+  assert.doesNotMatch(cardLines(card, 36), /END/);
+  assert.match(cardLines(card, 36), /to expand/);
+  assert.match(cardLines(card, 100), /END/);
+  assert.doesNotMatch(cardLines(card, 100), /to expand/);
+});
+
 const theme = { fg: (_color, text) => text, bg: (_color, text) => text, bold: text => text };
 const render = (message, expanded = true, width = 120) => renderer(message, { expanded }, theme).render(width).map(line => line.trimEnd());
 const details = (id, description, result, status = 'completed') => ({ id, description, status,
@@ -76,6 +133,21 @@ test('collapsed batch keeps first-line previews and hides later result lines', (
   assert.equal(rows.length, 3);
   assert.match(rows[1], /SECOND_LINE_00/);
   assert.doesNotMatch(rows.join('\n'), /SECOND_LINE_01|SECOND_LINE_29|ERROR_LAST|<task/);
+});
+
+test('expanded main-session batch shows each completed run of the same agent in order', () => {
+  const id = 'same-child';
+  const outputs = ['First result\nFIRST_TAIL', 'Follow-up result\nSECOND_TAIL'];
+  const [firstRun, nextRun] = outputs.map(output => details(id, 'Same child', output));
+  const combined = message(outputs.map(output => envelope(id, output)).join('\n\n'), firstRun, [nextRun]);
+  const card = new CustomMessageComponent(combined, renderer);
+  card.setExpanded(true);
+  const rows = sections(cardLines(card).split('\n'));
+  assert.equal(rows.length, 2);
+  assert.match(rows[0], /First result[\s\S]*FIRST_TAIL/);
+  assert.doesNotMatch(rows[0], /SECOND_TAIL/);
+  assert.match(rows[1], /Follow-up result[\s\S]*SECOND_TAIL/);
+  assert.doesNotMatch(rows[1], /FIRST_TAIL/);
 });
 
 test('expanded content-block messages preserve all result lines', () => {
